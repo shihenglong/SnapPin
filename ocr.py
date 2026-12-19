@@ -1,4 +1,4 @@
-"""OCR 引擎 — PixPin 式三段式管线（检测→裁块→超分→识别）+ RapidOCR 回退。
+﻿"""OCR 引擎 — PixPin 式三段式管线（检测→裁块→超分→识别）+ RapidOCR 回退。
 
 主路径是**进程内推理**（ocr_engine.OcrPipeline，与 PixPin 的 ncnn 三段结构
 一致）：检测与识别分离之后，每块文字可以单独决定要不要超分、用哪个识别
@@ -20,6 +20,8 @@ _EXE = os.path.join(_VENDOR, "RapidOCR-json.exe")
 _MODELS = os.path.join(_VENDOR, "models")
 
 
+_V5_MODEL = ("ch_PP-OCRv5_det_mobile.onnx", "ch_PP-OCRv5_rec_mobile.onnx", "ppocrv5_dict.txt")
+
 _lang_models = {  # 语种 -> (det, rec, keys)
     "zh": ("ch_PP-OCRv4_det_infer.onnx", "rec_ch_PP-OCRv4_infer.onnx", "dict_chinese.txt"),
     "en": ("ch_PP-OCRv3_det_infer.onnx", "rec_en_PP-OCRv3_infer.onnx", "dict_chinese.txt"),
@@ -28,6 +30,30 @@ _lang_models = {  # 语种 -> (det, rec, keys)
     "ko": ("ch_PP-OCRv3_det_infer.onnx", "rec_korean_PP-OCRv3_infer.onnx", "dict_korean.txt"),
     "ru": ("ch_PP-OCRv3_det_infer.onnx", "rec_cyrillic_PP-OCRv3_infer.onnx", "dict_cyrillic.txt"),
 }
+
+
+def _resolve_model_tuple(lang: str = "zh") -> tuple[str, str, str]:
+    """优先使用 PP-OCRv5 Mobile（中/英/日/繁单模型通吃），缺失则无缝回退 v4/v3。"""
+    if lang in ("zh", "en", "cht", "ja") and all(
+        os.path.isfile(os.path.join(_MODELS, f)) for f in _V5_MODEL
+    ):
+        return _V5_MODEL
+    return _lang_models.get(lang, _lang_models["zh"])
+
+
+def active_model_label(lang: str = "zh") -> str:
+    det, _rec, _keys = _resolve_model_tuple(lang)
+    if "PP-OCRv5" in det:
+        return "PP-OCRv5 Mobile（中/英/日/繁一体化）"
+    return "PP-OCRv4（本地 ONNX）"
+
+
+def detect_qrcodes_pixmap(pixmap) -> list[dict]:
+    """直接在主线程对 QPixmap 做零依赖二维码扫描（耗时 <15ms）。"""
+    img = _pixmap_to_bgr(pixmap)
+    if img is None:
+        return []
+    return ocr_engine.detect_qrcodes(img)
 
 
 def _pixmap_to_bgr(pixmap) -> np.ndarray:
@@ -77,12 +103,25 @@ class OcrRunner(QObject):
     def __init__(self, parent=None):
         super().__init__(parent)
         self._proc = None
+        self._tmp_file = None
         self._lang = "zh"
         self._chunks = []          # 待识别块 [(x, y, QPixmap)]
         self._chunk_items = []     # 已完成块的结果（已平移回全局坐标）
         self._thread = None        # 进程内推理的工作线程
         self._worker = None
         self._pipes = {}           # 语种 → OcrPipeline（ONNX session 复用）
+
+    def stop(self):
+        """退出应用时安全停止在途 OCR 线程或子进程，避免 Qt 析构正在运行的线程崩溃。"""
+        self._chunks = []
+        if self._proc is not None:
+            try:
+                self._proc.kill()
+                self._proc.waitForFinished(1000)
+            except Exception:
+                pass
+        self._cleanup()
+        self._teardown_thread()
 
     def set_lang(self, lang: str):
         if lang in _lang_models:
@@ -112,7 +151,7 @@ class OcrRunner(QObject):
         if self.busy():
             self.failed.emit("OCR 正在进行中")
             return
-        if ocr_engine.available():
+        if _engine_ready(self._lang):
             self._run_engine(pixmap)
             return
         # 回退路径：RapidOCR-json.exe（改造前的原实现，整段保留）
@@ -122,12 +161,12 @@ class OcrRunner(QObject):
         self._chunk_items = []
         self._run_chunk(tmp_path)
 
-    # ---- 进程内推理（PixPin 式三段管线）--------------------------
+    # ---- 进程内推理（PixPin 式三段管线，PP-OCRv5 优先）------------
     def _pipeline(self):
         """按语种取管线；模型 session 只加载一次并复用。"""
         pipe = self._pipes.get(self._lang)
         if pipe is None and self._lang not in self._pipes:
-            det, rec, keys = _lang_models[self._lang]
+            det, rec, keys = _resolve_model_tuple(self._lang)
             try:
                 pipe = ocr_engine.OcrPipeline(_MODELS, det, rec, keys)
             except Exception:
@@ -197,8 +236,15 @@ class OcrRunner(QObject):
     def _run_chunk(self, tmp_path=None):
         import tempfile
         _ox, _oy, pix = self._chunks[0]
-        path = tmp_path or os.path.join(tempfile.gettempdir(), "snappin_ocr.png")
+        if tmp_path:
+            path = tmp_path
+            self._tmp_file = None
+        else:
+            fd, path = tempfile.mkstemp(suffix=".png", prefix="snappin_ocr_")
+            os.close(fd)
+            self._tmp_file = path
         if not pix.save(path, "PNG"):
+            self._remove_tmp()
             self.failed.emit("图片保存失败")
             self._chunks = []
             return
@@ -217,12 +263,21 @@ class OcrRunner(QObject):
                 f"--maxSideLen={side}", f"--image_path={path}"]
         self._proc.start(_EXE, args)
 
+    def _remove_tmp(self):
+        if self._tmp_file:
+            try:
+                os.remove(self._tmp_file)
+            except OSError:
+                pass
+            self._tmp_file = None
+
     def _emit_failed(self, msg):
         self._cleanup()
         self._chunks = []
         self.failed.emit(msg)
 
     def _cleanup(self):
+        self._remove_tmp()
         if self._proc:
             self._proc.deleteLater()
             self._proc = None
@@ -287,9 +342,17 @@ class OcrRunner(QObject):
         return out
 
 
+def _engine_ready(lang: str = "zh") -> bool:
+    """进程内推理需要依赖库 + 对应语种的模型文件同时在位，否则回退 exe。"""
+    if not ocr_engine.available():
+        return False
+    det, rec, keys = _resolve_model_tuple(lang)
+    return all(os.path.isfile(os.path.join(_MODELS, f)) for f in (det, rec, keys))
+
+
 def available() -> bool:
     """进程内管线可用即算可用；否则看 RapidOCR-json.exe 是否在位。"""
-    return ocr_engine.available() or os.path.exists(_EXE)
+    return _engine_ready("zh") or os.path.exists(_EXE)
 
 
 if __name__ == "__main__":

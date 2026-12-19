@@ -1,4 +1,4 @@
-"""局域网剪贴板同步 — Ditto「朋友」式：好友列表 + 网络密码 + TCP 直传。
+﻿"""局域网剪贴板同步 — Ditto「朋友」式：好友列表 + 网络密码 + TCP 直传。
 
 发送：本机新增剪贴板条目 → 逐个好友建立 TCP 连接推送一帧（daemon 线程，
 失败静默，不阻塞 UI）。接收：QTcpServer 常驻监听，收满一帧后校验
@@ -24,6 +24,8 @@ from PySide6.QtCore import QByteArray, QObject, QMimeData, QTimer, Signal
 from PySide6.QtGui import QImage
 from PySide6.QtNetwork import QHostAddress, QTcpServer
 from PySide6.QtWidgets import QApplication
+
+import clipimg
 
 MAGIC = b"SNPSYNC\x01"
 _HDR = 12                      # 8 魔数 + 4 头长
@@ -83,6 +85,8 @@ class ClipSync(QObject):
                 srv.deleteLater()
 
     def stop(self):
+        for s in list(self._bufs.keys()):
+            self._drop(s)
         if self._server is not None:
             self._server.close()
             self._server.deleteLater()
@@ -165,6 +169,7 @@ class ClipSync(QObject):
     def _push(host: str, port: int, frame: bytes):
         try:
             with socket.create_connection((host, port), timeout=3) as s:
+                s.settimeout(15)          # 建连后调高发送超时，大图片在慢局域网不被截断
                 s.sendall(frame)
         except OSError:
             pass                          # 好友不在线/超时：静默，下次复制再试
@@ -222,7 +227,25 @@ class ClipSync(QObject):
         except Exception:
             self._drop(sock)
             return
-        total = _HDR + hlen + sum(int(n) for n in (header.get("fmts") or {}).values())
+        if not isinstance(header, dict):
+            self._drop(sock)
+            return
+        fmts = header.get("fmts") or {}
+        if not isinstance(fmts, dict):
+            self._drop(sock)
+            return
+        body_len = 0
+        try:
+            for n in fmts.values():
+                nv = int(n)
+                if nv < 0:
+                    self._drop(sock)
+                    return
+                body_len += nv
+        except (TypeError, ValueError):
+            self._drop(sock)
+            return
+        total = _HDR + hlen + body_len
         if total > _MAX_TOTAL:
             self._drop(sock)
             return
@@ -276,17 +299,27 @@ class ClipSync(QObject):
 
     def _replay_clipboard(self, payload: dict):
         """收到的条目回放到系统剪贴板；先抑制本地监听防回环，条目已手动入库。"""
+        if self._suppress is not None:
+            self._suppress(2)
+        fmts = payload["formats"]
+        is_pure_img = (not payload.get("text") and not payload.get("files")
+                       and bool(fmts)
+                       and all(k.startswith("image/") or k == "application/x-qt-image"
+                               for k in fmts))
+        if is_pure_img and (QApplication.platformName() or "").lower() != "offscreen":
+            raw = fmts.get("image/png") or next(iter(fmts.values()), b"")
+            img = QImage.fromData(QByteArray(raw)) if raw else QImage()
+            if not img.isNull() and clipimg.copy_image(img):
+                return
         md = QMimeData()
-        for fmt, data in payload["formats"].items():
+        for fmt, data in fmts.items():
             if data:
                 md.setData(fmt, QByteArray(data))
-        png = payload["formats"].get("image/png")
+        png = fmts.get("image/png")
         if png:
             img = QImage.fromData(QByteArray(png))
             if not img.isNull():
                 md.setImageData(img)
-        if self._suppress is not None:
-            self._suppress(2)
         QApplication.clipboard().setMimeData(md)
 
 

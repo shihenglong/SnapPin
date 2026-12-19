@@ -1,4 +1,4 @@
-"""SVG 线性图标集 — 手绘原始 SVG，仿 PixPin 细线性风格（不提取任何第三方资源）。"""
+﻿"""SVG 线性图标集 — 手绘原始 SVG，仿 PixPin 细线性风格（不提取任何第三方资源）。"""
 from PySide6.QtCore import QByteArray, Qt
 from PySide6.QtGui import QIcon, QImage, QPainter, QPixmap
 from PySide6.QtSvg import QSvgRenderer
@@ -12,6 +12,7 @@ _P = {
     "pen":       '<path d="M4 20 l1-4 L16.5 4.5 a1.8 1.8 0 0 1 3 3 L8 19 l-4 1 z M14.5 6.5 l3 3"/>',
     "marker":    '<path d="M9 17 L5 13 l8-8 4 4 -8 8 z M5 13 l-1.5 4.5 L8 16 M13 20 h7"/>',
     "mosaic":    '<path d="M4 4h4v4H4z M8 8h4v4H8z M12 4h4v4h-4z M16 8h4v4h-4z M4 12h4v4H4z M12 12h4v4h-4z M8 16h4v4H8z M16 16h4v4h-4z"/>',
+    "blur":      '<circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="4.5" stroke-dasharray="2 2"/><circle cx="12" cy="12" r="1.5"/>',
     "text":      '<path d="M5 6 V4.5 h14 V6 M12 4.5 V20 M9 20 h6"/>',
     "eraser":    '<path d="M8.5 20 L3.8 15.3 a1.5 1.5 0 0 1 0-2.1 L13.2 3.8 a1.5 1.5 0 0 1 2.1 0 l4.9 4.9 a1.5 1.5 0 0 1 0 2.1 L11 20 H8.5 z M7 9.5 l7 7 M11 20 h9"/>',
     "undo":      '<path d="M8 5 L3.5 9.5 L8 14 M3.5 9.5 H15 a5.5 5.5 0 0 1 0 11 H9"/>',
@@ -35,6 +36,25 @@ _P = {
     "longshot":  '<rect x="4" y="4" width="16" height="13" rx="1.5"/>'
                  '<path d="M12 6.5 v5.5 M9.5 9.5 l2.5 2.5 2.5-2.5"/>'
                  '<path d="M4 20.5 h16" stroke-dasharray="2.5 2.5"/>',
+    "qrcode":    '<rect x="4" y="4" width="6" height="6" rx="1"/><rect x="14" y="4" width="6" height="6" rx="1"/>'
+                 '<rect x="4" y="14" width="6" height="6" rx="1"/>'
+                 '<path d="M14 14 h2 v2 h-2 z M18 14 h2 v2 M14 18 h6 v2"/>',
+    "live_tr":   '<rect x="3" y="4.5" width="18" height="15" rx="2"/>'
+                 '<path d="M6.5 9.5 h5 M9 8 v5 M7.2 13 h3.6 M13.5 15.5 l2-5 2 5 M14.2 13.8 h2.6"/>',
+    "search":    '<circle cx="10.5" cy="10.5" r="6"/><path d="M15 15 L20 20"/>',
+    "lock":      '<rect x="5.5" y="10.5" width="13" height="9" rx="2"/><path d="M8.5 10.5 V8 a3.5 3.5 0 0 1 7 0 v2.5 M12 14 v3"/>',
+    "unlock":    '<rect x="5.5" y="10.5" width="13" height="9" rx="2"/><path d="M8.5 10.5 V8 a3.5 3.5 0 0 1 7 -.8"/>',
+    "sun":       '<circle cx="12" cy="12" r="4"/><path d="M12 3 v2 M12 19 v2 M4.9 4.9 l1.4 1.4 M17.7 17.7 l1.4 1.4 M3 12 h2 M19 12 h2 M4.9 19.1 l1.4-1.4 M17.7 6.3 l1.4-1.4"/>',
+    "moon":      '<path d="M20 14.5 A7.5 7.5 0 1 1 9.5 4 A6 6 0 0 0 20 14.5 z"/>',
+    "split":     '<rect x="3.5" y="5" width="17" height="14" rx="2"/><path d="M12 5 v14"/>',
+    "table":     '<rect x="3.5" y="5" width="17" height="14" rx="1.5"/><path d="M3.5 10 h17 M3.5 14.5 h17 M9.5 5 v14 M15 5 v14"/>',
+    "camera":    '<path d="M4 8.5 a2 2 0 0 1 2-2 h2 l1.5-2 h5 l1.5 2 h2 a2 2 0 0 1 2 2 v9 a2 2 0 0 1-2 2 H6 a2 2 0 0 1-2-2 z"/><circle cx="12" cy="13" r="3.2"/>',
+    "dots":      '<circle cx="5" cy="12" r="1.4"/><circle cx="12" cy="12" r="1.4"/><circle cx="19" cy="12" r="1.4"/>',
+    "img":       '<rect x="4" y="5" width="16" height="14" rx="2"/><circle cx="9" cy="10" r="1.5"/><path d="M4.5 17 l4.5-4.5 3 3 3.5-3.5 4 4"/>',
+    "file":      '<path d="M7 3.5 h7 l4 4 V20.5 H7 z M14 3.5 V7.5 h4"/>',
+    "box":       '<rect x="4.5" y="6.5" width="15" height="12" rx="1.5"/><path d="M4.5 10.5 h15 M9.5 6.5 v4"/>',
+    "trash":     '<path d="M4.5 7 h15 M9.5 7 V5 h5 v2 M7 7 l1 13 h8 l1-13 M10 11 v6 M14 11 v6"/>',
+    "settings":  '<circle cx="12" cy="12" r="3"/><path d="M12 3.5 v2 M12 18.5 v2 M5 7 l1.7 1 M17.3 16 l1.7 1 M5 17 l1.7-1 M17.3 8 l1.7-1"/>',
     # 设置导航
     "nav_system":'<path d="M5 7 h9 M17.5 7 H19 M5 12 h2 M10.5 12 H19 M5 17 h9 M17.5 17 H19"/>'
                  '<circle cx="15.7" cy="7" r="1.8"/><circle cx="8.7" cy="12" r="1.8"/><circle cx="15.7" cy="17" r="1.8"/>',
@@ -58,9 +78,10 @@ _P = {
 
 
 def icon(name: str, color: str = "#5F6368", size: int = 24, stroke: float = 1.5) -> QIcon:
+    body = _P[name].replace("currentColor", color)
     svg = (f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" '
-           f'stroke="{color}" stroke-width="{stroke}" stroke-linecap="round" '
-           f'stroke-linejoin="round">{_P[name]}</svg>')
+           f'color="{color}" stroke="{color}" stroke-width="{stroke}" stroke-linecap="round" '
+           f'stroke-linejoin="round">{body}</svg>')
     img = QImage(size, size, QImage.Format_ARGB32)
     img.fill(Qt.transparent)
     p = QPainter(img)

@@ -13,6 +13,12 @@ if sys.stderr is None:            # pythonw/打包 exe 无控制台：重定向�
     try:
         os.makedirs(_config.APP_DIR, exist_ok=True)   # 新机器首启目录还不存在
         _log_path = os.path.join(_config.APP_DIR, "snappin.log")
+        # 日志超过 2MB 自动轮转，避免常驻运行无限膨胀
+        if os.path.isfile(_log_path) and os.path.getsize(_log_path) > 2 * 1024 * 1024:
+            try:
+                os.replace(_log_path, _log_path + ".bak")
+            except OSError:
+                pass
         sys.stderr = open(_log_path, "a", buffering=1, encoding="utf-8", errors="replace")
         sys.stdout = sys.stderr
     except Exception:
@@ -27,6 +33,7 @@ from PySide6.QtWidgets import (QApplication, QMenu, QMessageBox,
                                QSystemTrayIcon)
 
 import config
+import theme
 import updater
 from icons import APP_ICON_SVG
 from hotkeys import HotkeyManager, combo_key, split_combos
@@ -108,6 +115,7 @@ class App:
         self.qapp.setQuitOnLastWindowClosed(False)
         self.qapp.setWindowIcon(app_icon())
         self.cfg = config.load()
+        self._t = theme.apply_app_palette(self.qapp, self.cfg)
         self._hk_fail_pending = []       # 热键失败提示聚合（防连发）
         self._hk_fail_timer = None
         self._settings_dlg = None        # 设置页单例（非模态，可与截图/贴图共存）
@@ -204,6 +212,11 @@ class App:
                 except Exception:
                     pass
             try:
+                import offline_dict as _od
+                _od.warmup()
+            except Exception:
+                pass
+            try:
                 import ocr as _ocr
                 if _ocr.available():
                     _ocr.OcrRunner().warmup()
@@ -216,10 +229,7 @@ class App:
         self.tray = QSystemTrayIcon(app_icon())
         self.tray.setToolTip("SnapPin — 截图 / 贴图 / 剪贴板历史 / 密码管理")
         menu = QMenu()
-        menu.setStyleSheet(
-            "QMenu{background:white;border:1px solid #E5E6EB;border-radius:8px;padding:4px;}"
-            "QMenu::item{padding:6px 30px;border-radius:5px;}"
-            "QMenu::item:selected{background:#EAF2FF;color:#2E7CF6;}")
+        menu.setStyleSheet(theme.menu_qss(self._t))
         act_shot = QAction(f"截图 ({self._hk_text(self.cfg['hotkeys'].get('capture'))})", menu)
         act_pin = QAction("贴图（剪贴板）", menu)
         act_hide = QAction("隐藏/显示贴图", menu)
@@ -415,16 +425,19 @@ class App:
             self.clip_win.refresh()
 
     def _teardown_clip(self):
-        for attr in ("clip_monitor", "clip_win", "clip_sync"):
+        for attr in ("clip_sync", "clip_monitor", "clip_win"):
             obj = getattr(self, attr, None)
             if obj:
                 try:
                     if hasattr(obj, "stop"):
                         obj.stop()
-                    obj.hide()
+                    if hasattr(obj, "hide"):
+                        obj.hide()
                 except Exception:
                     pass
                 obj.deleteLater()
+        if getattr(self, "clip_store", None) is not None:
+            self.clip_store.close()
         self.clip_monitor = None
         self.clip_win = None
         self.clip_sync = None
@@ -452,12 +465,21 @@ class App:
 
     # ------------------------------------------------ 截图
     def start_capture(self):
-        if self._overlay is not None and self._overlay.isVisible():
-            return
+        if self._overlay is not None:
+            try:
+                if self._overlay.isVisible() or getattr(self._overlay, "_longshot", False) \
+                        or getattr(self._overlay, "_gif", False):
+                    # 长截图/GIF 期间再次按截图热键：把工具栏与预览窗抬升置顶并提示，
+                    # 绝不静默吞掉导致用户误以为工具失效
+                    self._overlay.reveal_active_mode()
+                    return
+            except RuntimeError:
+                self._overlay = None
         from PySide6.QtGui import QCursor
         from capture import CaptureOverlay
         screen = self.qapp.screenAt(QCursor.pos()) or self.qapp.primaryScreen()
-        self._overlay = CaptureOverlay(screen, self.cfg)
+        self._overlay = CaptureOverlay(
+            screen, self.cfg, ocr_runner=self.ocr, translator=self.translator)
         self._overlay.setAttribute(Qt.WA_DeleteOnClose, True)
         self._overlay.sig_pin.connect(self._on_pin)
         self._overlay.sig_pin_translate.connect(self._on_pin_translate)
@@ -468,6 +490,11 @@ class App:
         self._overlay.sig_cancelled.connect(lambda: setattr(self, "_overlay", None))
         self._overlay.destroyed.connect(lambda: setattr(self, "_overlay", None))
         self._overlay.start()
+        try:
+            import winfront
+            winfront.force_front(self._overlay)
+        except Exception:
+            pass
 
     def _on_pin(self, pix: QPixmap, glob: QRect, translate: bool = False):
         try:
@@ -476,8 +503,8 @@ class App:
             w = PinWindow(pix, glob.topLeft(), self.cfg, self.ocr, self.translator)
             w.show()
             w.setWindowOpacity(op)
-            if self._pins_hidden:
-                w.hide()
+            # 新钉出贴图始终可见，并复位隐藏态（避免曾误按隐藏后新贴图全隐身）
+            self._pins_hidden = False
             if translate:
                 # 钉图即翻译：取字还在跑时 translate_replace 自己等 OCR 完成后重试
                 w.translate_replace()
@@ -502,11 +529,15 @@ class App:
     def close_pins(self):
         from pinwin import PinWindow
         PinWindow.close_all()
+        self._pins_hidden = False
 
     def toggle_pins(self):
         from pinwin import PinWindow
+        if not PinWindow.instances:
+            self._pins_hidden = False
+            return
         PinWindow.toggle_visible()
-        self._pins_hidden = not self._pins_hidden
+        self._pins_hidden = not any(w.isVisible() for w in PinWindow.instances)
 
     # ------------------------------------------------ 设置
     def open_settings(self):
@@ -533,8 +564,28 @@ class App:
             self.tray.showMessage("SnapPin", f"打开设置失败，详见 {log}",
                                   QSystemTrayIcon.Warning, 4000)
 
+    def _apply_theme(self):
+        """将当前主题即时同步到 QApplication 调色板与全部已打开窗口/托盘菜单。"""
+        self._t = theme.apply_app_palette(self.qapp, self.cfg)
+        if getattr(self, "_menu", None) is not None:
+            self._menu.setStyleSheet(theme.menu_qss(self._t))
+        if getattr(self, "_settings_dlg", None) is not None:
+            self._settings_dlg.apply_theme(self._t)
+        if getattr(self, "clip_win", None) is not None:
+            self.clip_win.apply_theme(self._t)
+        if getattr(self, "_pw_win", None) is not None:
+            self._pw_win.apply_theme(self._t)
+        try:
+            from pinwin import PinWindow
+            for pw in list(PinWindow.instances):
+                if hasattr(pw, "apply_theme"):
+                    pw.apply_theme(self._t)
+        except Exception:
+            pass
+
     def _apply_settings(self):
         config.save(self.cfg)
+        self._apply_theme()
         config.set_autostart(self.cfg["system"]["autostart"])
         if self.cfg["capture"].get("autosave"):
             n = config.cleanup_old_shots(self.cfg["capture"].get("retention_days", 30))
@@ -553,6 +604,23 @@ class App:
 
     def quit(self):
         self.hotkeys.stop()
+        if self._overlay is not None:
+            try:
+                self._overlay.close()
+            except Exception:
+                pass
+            self._overlay = None
+        try:
+            from pinwin import PinWindow
+            PinWindow.close_all()
+        except Exception:
+            pass
+        if self.ocr is not None and hasattr(self.ocr, "stop"):
+            try:
+                self.ocr.stop()
+            except Exception:
+                pass
+        self._teardown_clip()
         if getattr(self, "_pw_store", None):
             try:
                 self._pw_store.close()
@@ -570,18 +638,7 @@ def main():
         os.environ.pop("QT_QPA_PLATFORM", None)
     qapp = QApplication(sys.argv)
     qapp.setApplicationName("SnapPin")
-    # 强制浅色调色板：系统深色模式下，原生弹出层（下拉列表/tooltip）不再黑底白字失明
-    from PySide6.QtGui import QPalette, QColor
-    pal = qapp.palette()
-    for role, color in ((QPalette.Window, "#F5F6F7"), (QPalette.WindowText, "#1D2129"),
-                        (QPalette.Base, "#FFFFFF"), (QPalette.AlternateBase, "#F5F6F7"),
-                        (QPalette.Text, "#1D2129"), (QPalette.Button, "#FFFFFF"),
-                        (QPalette.ButtonText, "#1D2129"), (QPalette.ToolTipBase, "#FFFFFF"),
-                        (QPalette.ToolTipText, "#1D2129"), (QPalette.Highlight, "#2E7CF6"),
-                        (QPalette.HighlightedText, "#FFFFFF"),
-                        (QPalette.PlaceholderText, "#9AA0AC")):
-        pal.setColor(role, QColor(color))
-    qapp.setPalette(pal)
+    theme.apply_app_palette(qapp, config.load())
     app_holder = {}
 
     def on_second():

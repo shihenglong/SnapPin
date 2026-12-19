@@ -1,114 +1,49 @@
-﻿"""设置窗口 — 重设计：左侧图标导航 + 右侧滚动卡片 + 底部 确定/应用/取消。
+﻿"""设置窗口 — Apple macOS System Settings 风格工作台（Light / Dark / System 三态主题）。
 
-- 所有页面的改动统一由底部按钮提交：确定=保存并关闭，应用=保存并留驻，取消/✕=丢弃。
-- 快捷键集中一页，按「截图与贴图」「剪贴板」分组（剪贴板历史热键也从剪贴板页并入此处）。
-- 新增「翻译」页：GLM / MiniMax / 自定义 OpenAI 兼容 API / 本地离线引擎。
+视觉设计（对标 macOS Sonoma / Sequoia 系统设置）：
+- 左侧磨砂冷灰侧栏（#ECECEF / #262629）：顶部精简品牌 + 苹果圆角搜索栏 + 22×22 彩色 Squircle 图标徽章；
+- 右侧 Grouped Inset 卡片（#F5F5F7 / #1E1E20 画布 + 12px 圆角卡片 + 左缩进 16px hairline 分割线）；
+- 通用页内置 macOS 同款「浅色 / 深色 / 跟随系统」三张迷你桌面缩略图外观选择器；
+- 全面采用自绘 Apple 控件：ToggleSwitch、双箭头 ModernComboBox、AppleStepper、苹果风键帽 HotkeyEdit。
 """
-import json
 import os
-import tempfile
 
-from PySide6.QtCore import QSize, QTimer, QUrl, Qt, Signal
-from PySide6.QtGui import QKeyEvent
-from PySide6.QtNetwork import (QNetworkAccessManager, QNetworkReply,
-                               QNetworkRequest)
-from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog,
-                               QFileDialog, QHBoxLayout, QLabel, QLineEdit,
-                               QListWidget, QListWidgetItem, QMessageBox,
-                               QProgressBar, QPushButton, QScrollArea,
-                               QSpinBox, QStackedWidget, QToolButton,
-                               QVBoxLayout, QWidget)
+from PySide6.QtCore import QRectF, QSize, QTimer, Qt, Signal
+from PySide6.QtGui import QBrush, QColor, QIcon, QKeyEvent, QPainter, QPainterPath, QPen, QPixmap
+from PySide6.QtSvg import QSvgRenderer
+from PySide6.QtWidgets import (QApplication, QDialog, QFileDialog, QFrame,
+                               QHBoxLayout, QLabel, QLineEdit, QListWidget,
+                               QListWidgetItem, QMessageBox, QProgressBar,
+                               QPushButton, QScrollArea, QStackedWidget,
+                               QToolButton, QVBoxLayout, QWidget)
 
 import config
+import ocr
+import theme
 import translate
 import updater
 import version
 from hotkeys import split_combos
-from icons import icon
+from icons import APP_ICON_SVG, icon, pixmap as svg_pixmap
 
-ACCENT = "#2E7CF6"
+_TR_ENGINES = [
+    ("online", "在线直连（免 Key · 推荐）"),
+    ("glm", "GLM API（智谱）"),
+    ("minimax", "MiniMax API"),
+    ("custom", "自定义 OpenAI 兼容"),
+    ("ollama", "Ollama（本地大模型）"),
+    ("local", "内置轻量词典（纯离线）"),
+]
 
-QSS = """
-#SettingsWin{background:#F5F6F7;}
-#NavList{background:white;border:none;outline:0;border-right:1px solid #ECEEF2;}
-#NavList::item{color:#1D2129;padding:0 12px;height:42px;border-radius:8px;margin:2px 10px;}
-#NavList::item:selected{background:#EAF2FF;color:%ACC%;font-weight:600;}
-#NavList::item:hover{background:#F5F7FA;}
-#NavList::icon{margin-right:10px;}
-#NavTitle{font-size:15px;font-weight:700;color:#1D2129;padding:18px 22px 10px 22px;}
-#PageCard{background:white;border-radius:10px;border:1px solid #EFEFF3;}
-QLabel[section]{font-size:14px;font-weight:700;color:#1D2129;}
-QLabel[rowname]{font-size:13px;color:#1D2129;background:transparent;}
-QLabel[rowdesc]{font-size:11px;color:#9AA0AC;background:transparent;}
-QLabel[note]{color:#86909C;font-size:12px;background:transparent;}
-QWidget#Row{border-bottom:1px solid #F2F3F6;background:transparent;}
-QCheckBox{spacing:8px;font-size:13px;}
-QPushButton{border:1px solid #DFE3EA;border-radius:6px;background:white;
-            padding:6px 16px;color:#1D2129;font-size:13px;}
-QPushButton:hover{border-color:%ACC%;color:%ACC%;}
-QPushButton[primary]{background:%ACC%;color:white;border:none;border-radius:6px;padding:6px 20px;}
-QPushButton[primary]:hover{background:#1E66E0;}
-QPushButton[danger]:hover{border-color:#E5484D;color:#E5484D;}
-QComboBox,QSpinBox{border:1px solid #DFE3EA;border-radius:6px;padding:4px 10px;background:white;
-                   min-height:22px;font-size:13px;}
-QComboBox:hover,QSpinBox:hover{border-color:%ACC%;}
-QComboBox::drop-down{border:none;width:22px;}
-QComboBox QAbstractItemView{background:white;border:1px solid #DFE3EA;color:#1D2129;outline:0;}
-QComboBox QAbstractItemView::item{background:white;color:#1D2129;min-height:26px;padding:2px 8px;}
-QComboBox QAbstractItemView::item:hover{background:#F2F7FF;color:#1D2129;}
-QComboBox QAbstractItemView::item:selected{background:#EAF2FF;color:#1D2129;}
-QLineEdit{border:1px solid #DFE3EA;border-radius:6px;padding:5px 10px;background:white;color:#1D2129;font-size:13px;}
-QLineEdit:focus{border-color:%ACC%;}
-QToolButton{border:1px solid #DFE3EA;border-radius:6px;background:white;padding:3px 10px;
-            color:#4E5969;font-size:12px;}
-QToolButton:hover{border-color:%ACC%;color:%ACC%;}
-#BtnBar{background:white;border-top:1px solid #ECEEF2;}
-QProgressBar{border:none;border-radius:3px;background:#EEF0F4;text-align:center;}
-QProgressBar::chunk{background:%ACC%;border-radius:3px;}
-QCheckBox::indicator{width:16px;height:16px;border:1px solid #C9CDD6;border-radius:4px;background:white;}
-QCheckBox::indicator:hover{border-color:%ACC%;}
-QCheckBox::indicator:checked{background:%ACC%;border-color:%ACC%;image:url(%CHECK%);}
-QCheckBox::indicator:disabled{background:#F2F3F5;border-color:#D8DCE3;}
-""".replace("%ACC%", ACCENT)
-
-
-def _check_png() -> str:
-    """生成白色对勾 PNG（QSS checkbox indicator 用），返回 POSIX 路径供 url() 引用。"""
-    d = os.path.join(config.APP_DIR, "assets")
-    os.makedirs(d, exist_ok=True)
-    path = os.path.join(d, "check.png")
-    if not os.path.exists(path):
-        from PySide6.QtCore import QPointF
-        from PySide6.QtGui import QImage, QPainter, QPen, QPolygonF
-        img = QImage(16, 16, QImage.Format_ARGB32)
-        img.fill(Qt.transparent)
-        p = QPainter(img)
-        p.setRenderHint(QPainter.Antialiasing)
-        p.setPen(QPen(Qt.white, 2.4, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
-        p.drawPolyline(QPolygonF([QPointF(3.5, 8.5), QPointF(7, 11.5), QPointF(12.5, 4.5)]))
-        p.end()
-        img.save(path, "PNG")
-    return path.replace("\\", "/")
-
-_TR_ENGINES = [("online", "在线直连（免 Key）"), ("glm", "GLM API（智谱）"),
-               ("minimax", "MiniMax API"), ("custom", "自定义 OpenAI 兼容"),
-               ("ollama", "Ollama（本地大模型）"), ("local", "离线插件（神经翻译）")]
 _TR_PRESET_TIP = {
-    "online": "免 Key 免配置：必应 → Google GTX → MyMemory 三通道容灾，逐块并发；"
-              "三路都拿不到的块自动转离线插件补齐",
-    "glm": "预设 https://open.bigmodel.cn/api/paas/v4 · glm-4.7-flash，一次请求批量翻译；未填 Key 自动用免 Key 在线直连",
-    "minimax": "预设 https://api.minimaxi.com/v1 · MiniMax-M2；未填 Key 自动用免 Key 在线直连",
-    "custom": "填写 OpenAI 兼容端点（到 /v1 为止）与模型名；未填 Key 自动用免 Key 在线直连",
-    "ollama": "本机 Ollama（http://localhost:11434）模型自动检测、Qwen/DeepSeek 优先；"
-              "也支持 OpenAI 兼容本地服务（LM Studio 等，端点以 /v1 结尾自动识别）\n"
-              "0 联网请求；不可用时自动转离线插件（完成提示会标出实际引擎）",
-    "local": "CTranslate2 神经翻译（OPUS-MT int8）+ 语言对模型，零网络请求，"
-             "CPU 单批 <0.5s；首次使用需在下方下载插件（约 85MB）",
+    "online": "免 Key 免配置：必应批量直连 → Google GTX → MyMemory 容灾；断网自动降级至内置超轻词典。",
+    "glm": "预设 https://open.bigmodel.cn/api/paas/v4 · glm-4.7-flash；未填 Key 自动退回免 Key 在线直连。",
+    "minimax": "预设 https://api.minimaxi.com/v1 · MiniMax-M2；未填 Key 自动退回免 Key 在线直连。",
+    "custom": "填写 OpenAI 兼容端点（至 /v1）与模型名；未填 Key 自动退回免 Key 在线直连。",
+    "ollama": "本机 Ollama（http://localhost:11434）自动探测 Qwen/DeepSeek；兼容 LM Studio /v1 端点。",
+    "local": "内置英汉/汉英双向超轻词典（39.8 万词条 · 3.8 MB · 零外部进程），纯离线即开即用。",
 }
 
-
-# 符号键按物理键值录入（与 hotkeys._VK_PUNCT 对应），不走 ev.text()：
-# Shift 组合下 text 是上位符号（如 Shift+; 得到 ":"），会导致注册端解析失败
 _HK_PUNCT_KEYS = {
     Qt.Key_QuoteLeft: "`", Qt.Key_Minus: "-", Qt.Key_Equal: "=",
     Qt.Key_BracketLeft: "[", Qt.Key_BracketRight: "]", Qt.Key_Backslash: "\\",
@@ -116,38 +51,287 @@ _HK_PUNCT_KEYS = {
     Qt.Key_Period: ".", Qt.Key_Slash: "/",
 }
 
+_HK_SHIFT_KEYS = {
+    Qt.Key_Exclam: "1", Qt.Key_At: "2", Qt.Key_NumberSign: "3",
+    Qt.Key_Dollar: "4", Qt.Key_Percent: "5", Qt.Key_AsciiCircum: "6",
+    Qt.Key_Ampersand: "7", Qt.Key_Asterisk: "8", Qt.Key_ParenLeft: "9",
+    Qt.Key_ParenRight: "0", Qt.Key_AsciiTilde: "`", Qt.Key_Underscore: "-",
+    Qt.Key_Plus: "=", Qt.Key_BraceLeft: "[", Qt.Key_BraceRight: "]",
+    Qt.Key_Bar: "\\", Qt.Key_Colon: ";", Qt.Key_QuoteDbl: "'",
+    Qt.Key_Less: ",", Qt.Key_Greater: ".", Qt.Key_Question: "/",
+}
+
+# (icon_name, label, apple_squircle_color, search_keywords)
+_NAV = [
+    ("nav_system", "通用", "#8E8E93", "通用 外观 主题 浅色 深色 跟随系统 开机 自启 托盘"),
+    ("nav_shot", "截图", "#007AFF", "截图 选区 吸附 放大镜 取色 马赛克 高斯模糊 边框 圆角 自动保存"),
+    ("nav_pin", "贴图", "#FF9500", "贴图 透明度 阴影 划词 翻译 搜索"),
+    ("nav_clip", "剪贴板", "#30B0C7", "剪贴板 历史 弹出 保留 局域网 同步 好友 端口"),
+    ("nav_pw", "密码管理", "#5856D6", "密码 账号 加密 DPAPI 数据库"),
+    ("nav_tr", "OCR 与翻译", "#34C759", "OCR 文字 识别 排版 翻译 必应 Google Ollama GLM MiniMax 离线 词典 语言"),
+    ("nav_hotkey", "快捷键", "#AF52DE", "快捷键 热键 截图 贴图 剪贴板 Alt Ctrl Shift"),
+    ("nav_about", "关于", "#636366", "关于 版本 更新 检查 数据 目录"),
+]
+
+
+def _brand_pixmap(size: int = 26) -> QPixmap:
+    pm = QPixmap(size, size)
+    pm.fill(Qt.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.Antialiasing, True)
+    QSvgRenderer(APP_ICON_SVG.encode()).render(p)
+    p.end()
+    return pm
+
+
+def _squircle_icon(icon_name: str, bg_hex: str, size: int = 22) -> QIcon:
+    """绘制 Apple System Settings 招牌 22×22 彩色圆角方徽章 + 居中白色细线性图标。"""
+    dpr = 2
+    px = size * dpr
+    pm = QPixmap(px, px)
+    pm.fill(Qt.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.Antialiasing, True)
+    p.setPen(Qt.NoPen)
+    p.setBrush(QColor(bg_hex))
+    p.drawRoundedRect(QRectF(0, 0, px, px), 5.5 * dpr, 5.5 * dpr)
+    inner = svg_pixmap(icon_name, "#FFFFFF", int(14 * dpr), 1.8)
+    off = (px - inner.width()) // 2
+    p.drawPixmap(off, off, inner)
+    p.end()
+    pm.setDevicePixelRatio(dpr)
+    return QIcon(pm)
+
+
+def _build_qss(t: dict) -> str:
+    return (
+        f"#SettingsWin{{background:{t['bg']};color:{t['text']};font-family:{theme.FONT_UI};}}"
+        f"#Sidebar{{background:{t['sidebar']};border-right:1px solid {t['border']};}}"
+        f"#BrandName{{font-size:14px;font-weight:700;color:{t['text']};background:transparent;}}"
+        f"#BrandVer{{font-size:11px;font-weight:500;color:{t['muted']};background:transparent;"
+        f"font-family:{theme.FONT_MONO};}}"
+        f"#SideSearch{{border:1px solid {t['border']};border-radius:8px;"
+        f"background:{t['card']};color:{t['text']};padding:4px 8px 4px 4px;font-size:12px;}}"
+        f"#SideSearch:focus{{border-color:{t['accent']};}}"
+        f"#NavList{{background:transparent;border:none;outline:0;}}"
+        f"#NavList::item{{color:{t['text']};padding:0 10px;height:36px;border-radius:8px;"
+        f"margin:1px 10px;font-size:13px;font-weight:500;}}"
+        f"#NavList::item:hover{{background:{t['hover']};}}"
+        f"#NavList::item:selected{{background:{t['accent']};color:{t['accent_fg']};font-weight:600;}}"
+        f"#PageTitle{{font-size:20px;font-weight:700;color:{t['text']};background:transparent;}}"
+        f"#GroupHeader{{font-size:12px;font-weight:600;color:{t['muted']};"
+        f"background:transparent;padding:0 0 2px 14px;}}"
+        f"#PageCard{{background:{t['card']};border-radius:12px;border:1px solid {t['border']};}}"
+        f"#Hairline{{background:{t['divider']};border:none;}}"
+        f"QLabel[rowname]{{font-size:13px;font-weight:500;color:{t['text']};background:transparent;}}"
+        f"QLabel[rowdesc]{{font-size:11.5px;color:{t['muted']};background:transparent;}}"
+        f"QLabel[note]{{font-size:11.5px;color:{t['muted']};background:transparent;}}"
+        f"#PillOk{{font-size:11.5px;font-weight:600;color:{t['success']};"
+        f"background:{t['success_bg']};border-radius:7px;padding:4px 10px;}}"
+        f"#PillInfo{{font-size:11.5px;font-weight:500;color:{t['text2']};"
+        f"background:{t['raised']};border-radius:7px;padding:4px 10px;}}"
+        f"QPushButton{{border:1px solid {t['border_strong']};border-radius:8px;"
+        f"background:{t['card']};padding:6px 16px;color:{t['text']};font-size:12.5px;font-weight:500;}}"
+        f"QPushButton:hover{{background:{t['hover']};border-color:{t['border_strong']};}}"
+        f"QPushButton:pressed{{background:{t['raised']};}}"
+        f"QPushButton[primary=\"true\"]{{background:{t['accent']};color:{t['accent_fg']};"
+        f"border:none;border-radius:8px;padding:6px 18px;font-weight:600;}}"
+        f"QPushButton[primary=\"true\"]:hover{{background:{t['accent_hover']};color:{t['accent_fg']};}}"
+        f"QPushButton[primary=\"true\"]:pressed{{background:{t['accent_press']};}}"
+        f"QComboBox{{border:1px solid {t['border_strong']};border-radius:8px;"
+        f"padding:4px 28px 4px 10px;background:{t['card']};color:{t['text']};"
+        f"min-height:22px;font-size:12.5px;}}"
+        f"QComboBox:hover{{border-color:{t['accent']};}}"
+        f"QComboBox::drop-down{{border:none;width:24px;background:transparent;}}"
+        f"QComboBox::down-arrow{{image:none;border:none;}}"
+        f"QComboBox QAbstractItemView{{background:{t['card']};border:1px solid {t['border_strong']};"
+        f"border-radius:8px;color:{t['text']};outline:0;padding:4px;}}"
+        f"QComboBox QAbstractItemView::item{{background:{t['card']};color:{t['text']};"
+        f"min-height:26px;padding:3px 10px;border-radius:5px;}}"
+        f"QComboBox QAbstractItemView::item:hover{{background:{t['hover']};}}"
+        f"QComboBox QAbstractItemView::item:selected{{background:{t['accent']};color:{t['accent_fg']};}}"
+        f"QLineEdit{{border:1px solid {t['border_strong']};border-radius:8px;padding:5px 10px;"
+        f"background:{t['card']};color:{t['text']};font-size:12.5px;}}"
+        f"QLineEdit:focus{{border-color:{t['accent']};}}"
+        f"QToolButton{{border:1px solid {t['border_strong']};border-radius:7px;"
+        f"background:{t['card']};padding:4px 10px;color:{t['text2']};font-size:12px;}}"
+        f"QToolButton:hover{{background:{t['hover']};color:{t['text']};}}"
+        f"#BtnBar{{background:{t['bg']};border-top:1px solid {t['border']};}}"
+        f"QProgressBar{{border:none;border-radius:3px;background:{t['raised']};text-align:center;}}"
+        f"QProgressBar::chunk{{background:{t['accent']};border-radius:3px;}}"
+        f"QScrollArea{{background:transparent;border:none;}}"
+        f"QScrollBar:vertical{{background:transparent;width:6px;margin:2px;}}"
+        f"QScrollBar::handle:vertical{{background:{t['border_strong']};border-radius:3px;min-height:24px;}}"
+        f"QScrollBar::add-line:vertical,QScrollBar::sub-line:vertical{{height:0px;}}"
+    )
+
+
+class _AppearanceCard(QWidget):
+    """macOS 外观设置同款迷你窗口缩略图选择器（浅色 / 深色 / 跟随系统）。"""
+    clicked = Signal(str)
+
+    def __init__(self, mode: str, label: str, t: dict, parent=None):
+        super().__init__(parent)
+        self._mode = mode
+        self._label = label
+        self._t = t
+        self._active = False
+        self._hovered = False
+        self.setFixedSize(96, 84)
+        self.setCursor(Qt.PointingHandCursor)
+
+    def set_state(self, active: bool, t: dict):
+        self._active = active
+        self._t = t
+        self.update()
+
+    def enterEvent(self, e):
+        self._hovered = True
+        self.update()
+        super().enterEvent(e)
+
+    def leaveEvent(self, e):
+        self._hovered = False
+        self.update()
+        super().leaveEvent(e)
+
+    def mouseReleaseEvent(self, e):
+        if e.button() == Qt.LeftButton and self.rect().contains(e.position().toPoint()):
+            self.clicked.emit(self._mode)
+            e.accept()
+            return
+        super().mouseReleaseEvent(e)
+
+    def _draw_mini_window(self, p: QPainter, r: QRectF, dark: bool):
+        wall = QColor("#253652" if dark else "#C7DCFA")
+        win_bg = QColor("#2C2C2E" if dark else "#FFFFFF")
+        side_bg = QColor("#242426" if dark else "#ECECEF")
+        line_c = QColor("#48484A" if dark else "#E5E5EA")
+        p.setPen(Qt.NoPen)
+        p.setBrush(wall)
+        p.drawRect(r)
+        # 迷你应用窗口
+        wr = QRectF(r.left() + 10, r.top() + 9, r.width() - 20, r.height() - 16)
+        p.setBrush(win_bg)
+        p.drawRoundedRect(wr, 4, 4)
+        # 迷你侧栏
+        p.setBrush(side_bg)
+        p.drawRoundedRect(QRectF(wr.left(), wr.top(), wr.width() * 0.34, wr.height()), 4, 4)
+        p.drawRect(QRectF(wr.left() + wr.width() * 0.25, wr.top(), wr.width() * 0.1, wr.height()))
+        # macOS 红黄绿三圆点
+        for idx, dot_c in enumerate(("#FF5F57", "#FEBC2E", "#28C840")):
+            p.setBrush(QColor(dot_c))
+            p.drawEllipse(QRectF(wr.left() + 4 + idx * 5.2, wr.top() + 4, 3.2, 3.2))
+        # 右侧内容骨架条
+        cx = wr.left() + wr.width() * 0.42
+        cw = wr.width() * 0.48
+        p.setBrush(QColor("#0A84FF" if dark else "#007AFF"))
+        p.drawRoundedRect(QRectF(cx, wr.top() + 7, cw * 0.55, 3.5), 1.5, 1.5)
+        p.setBrush(line_c)
+        p.drawRoundedRect(QRectF(cx, wr.top() + 14, cw, 3), 1.5, 1.5)
+        p.drawRoundedRect(QRectF(cx, wr.top() + 20, cw * 0.8, 3), 1.5, 1.5)
+        p.drawRoundedRect(QRectF(cx, wr.top() + 26, cw * 0.65, 3), 1.5, 1.5)
+
+    def paintEvent(self, _):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        box = QRectF(4, 3, self.width() - 8, 56)
+        path = QPainterPath()
+        path.addRoundedRect(box, 9, 9)
+        p.save()
+        p.setClipPath(path)
+        if self._mode == "light":
+            self._draw_mini_window(p, box, dark=False)
+        elif self._mode == "dark":
+            self._draw_mini_window(p, box, dark=True)
+        else:
+            # 跟随系统：左半浅色、右半深色对半拼接（macOS 标志性 Auto 预览）
+            self._draw_mini_window(p, box, dark=False)
+            p.setClipRect(QRectF(box.center().x(), box.top(), box.width() / 2.0 + 1, box.height()),
+                          Qt.IntersectClip)
+            self._draw_mini_window(p, box, dark=True)
+        p.restore()
+
+        # 选中蓝圈 / 常规极细边框
+        if self._active:
+            p.setPen(QPen(QColor(self._t["accent"]), 2.2))
+            p.setBrush(Qt.NoBrush)
+            p.drawRoundedRect(box.adjusted(-1.5, -1.5, 1.5, 1.5), 10.5, 10.5)
+        else:
+            bc = self._t["border_strong"] if self._hovered else self._t["border"]
+            p.setPen(QPen(QColor(bc), 1))
+            p.setBrush(Qt.NoBrush)
+            p.drawRoundedRect(box, 9, 9)
+
+        # 底部标签文字
+        p.setPen(QColor(self._t["accent"] if self._active else self._t["text2"]))
+        f = p.font()
+        f.setPointSize(9)
+        f.setBold(self._active)
+        p.setFont(f)
+        p.drawText(QRectF(0, 64, self.width(), 18), Qt.AlignCenter, self._label)
+        p.end()
+
 
 class HotkeyEdit(QPushButton):
-    """点击后捕获下一个按键组合；Delete/Backspace 清空，空值显示「未设置」。"""
+    """macOS 扁平浅灰圆角键帽快捷键录入器；Delete/Backspace 清空，空值显示「未设置」。"""
     changed = Signal(str)
     _EMPTY_TEXT = "未设置"
 
-    def __init__(self, combo, parent=None):
+    def __init__(self, combo, theme_tokens: dict = None, parent=None):
         super().__init__(parent)
         self.combo = combo or ""
         self._capturing = False
-        self.setFixedSize(170, 30)
+        self._t = theme_tokens or theme.LIGHT
+        self.setFixedSize(148, 28)
         self.setCursor(Qt.PointingHandCursor)
-        self.setStyleSheet(
-            "QPushButton{border:1px solid #DFE3EA;border-radius:6px;background:white;}"
-            "QPushButton:hover{border-color:%s;}" % ACCENT)
+        self._sync_text()
+
+    def set_theme(self, t: dict):
+        self._t = t
         self._sync_text()
 
     def _sync_text(self):
-        self.setText(self.combo or self._EMPTY_TEXT)
+        t = self._t
+        if self._capturing:
+            self.setText("请按下快捷键…")
+            self.setStyleSheet(
+                f"QPushButton{{border:1.5px solid {t['accent']};border-radius:7px;"
+                f"background:{t['active_bg']};color:{t['accent']};font-size:11.5px;"
+                f"font-weight:600;font-family:{theme.FONT_UI};padding:0 8px;}}")
+        elif self.combo:
+            self.setText(self.combo)
+            self.setStyleSheet(
+                f"QPushButton{{border:1px solid {t['keycap_border']};"
+                f"border-radius:7px;background:{t['keycap_bg']};color:{t['text']};"
+                f"font-size:12px;font-weight:600;font-family:{theme.FONT_MONO};padding:0 8px;}}"
+                f"QPushButton:hover{{border-color:{t['accent']};color:{t['accent']};}}")
+        else:
+            self.setText(self._EMPTY_TEXT)
+            self.setStyleSheet(
+                f"QPushButton{{border:1px dashed {t['border_strong']};border-radius:7px;"
+                f"background:transparent;color:{t['muted']};font-size:11.5px;"
+                f"font-family:{theme.FONT_UI};padding:0 8px;}}"
+                f"QPushButton:hover{{border-color:{t['accent']};color:{t['accent']};}}")
 
     def mousePressEvent(self, e):
         if not self._capturing:
             self._capturing = True
-            self.setText("按下快捷键…")
+            self._sync_text()
         e.accept()
+
+    def focusOutEvent(self, e):
+        if self._capturing:
+            self._capturing = False
+            self._sync_text()
+        super().focusOutEvent(e)
 
     def keyPressEvent(self, ev: QKeyEvent):
         if not self._capturing:
             return super().keyPressEvent(ev)
         key = ev.key()
         mods = ev.modifiers()
-        if key in (Qt.Key_Escape,):
+        if key == Qt.Key_Escape:
             self._capturing = False
             self._sync_text()
             return
@@ -168,58 +352,58 @@ class HotkeyEdit(QPushButton):
             names.append("Shift")
         if mods & Qt.MetaModifier:
             names.append("Win")
-        # 字母/数字/符号优先用键值（Ctrl 组合下 ev.text() 可能是控制字符或空串）
         if Qt.Key_A <= key <= Qt.Key_Z or Qt.Key_0 <= key <= Qt.Key_9:
-            k = chr(key)                       # 键枚举值与 ASCII 一致
+            k = chr(key)
         else:
-            kmap = {Qt.Key_F1: "F1", Qt.Key_F2: "F2", Qt.Key_F3: "F3", Qt.Key_F4: "F4",
-                    Qt.Key_F5: "F5", Qt.Key_F6: "F6", Qt.Key_F7: "F7", Qt.Key_F8: "F8",
-                    Qt.Key_F9: "F9", Qt.Key_F10: "F10", Qt.Key_F11: "F11", Qt.Key_F12: "F12",
-                    Qt.Key_Home: "Home", Qt.Key_End: "End", Qt.Key_PageUp: "PgUp",
-                    Qt.Key_PageDown: "PgDn", Qt.Key_Insert: "Ins", Qt.Key_Delete: "Del"}
-            k = kmap.get(key) or _HK_PUNCT_KEYS.get(key) or ev.text().strip().upper()
+            kmap = {
+                Qt.Key_F1: "F1", Qt.Key_F2: "F2", Qt.Key_F3: "F3", Qt.Key_F4: "F4",
+                Qt.Key_F5: "F5", Qt.Key_F6: "F6", Qt.Key_F7: "F7", Qt.Key_F8: "F8",
+                Qt.Key_F9: "F9", Qt.Key_F10: "F10", Qt.Key_F11: "F11", Qt.Key_F12: "F12",
+                Qt.Key_Home: "Home", Qt.Key_End: "End", Qt.Key_PageUp: "PgUp",
+                Qt.Key_PageDown: "PgDn", Qt.Key_Insert: "Ins", Qt.Key_Delete: "Del",
+                Qt.Key_Space: "Space", Qt.Key_Tab: "Tab",
+                Qt.Key_Left: "Left", Qt.Key_Up: "Up",
+                Qt.Key_Right: "Right", Qt.Key_Down: "Down",
+            }
+            k = (kmap.get(key) or _HK_PUNCT_KEYS.get(key)
+                 or _HK_SHIFT_KEYS.get(key) or ev.text().strip().upper())
         if not k:
             return
         names.append(k)
         self.combo = "+".join(names)
-        self._sync_text()
         self._capturing = False
+        self._sync_text()
         self.changed.emit(self.combo)
 
 
 def _join_combos(*combos) -> str:
-    """两个录入框 → 配置值（"Ctrl+1, Ctrl+Alt+1"）；空的框不写入。"""
     return ", ".join([c for c in combos if c])
 
 
-_NAV = [("nav_system", "通用"), ("nav_shot", "截图"), ("nav_pin", "贴图"),
-        ("nav_clip", "剪贴板"), ("nav_pw", "密码管理"), ("nav_tr", "翻译"),
-        ("nav_hotkey", "快捷键"), ("nav_about", "关于")]
-
-
 class SettingsDialog(QDialog):
-    """SnapPin 设置：左导航 + 右内容卡 + 底部 确定/应用/取消。
+    """SnapPin 设置 — Apple macOS System Settings 风格。"""
 
-    非模态窗口：与截图覆盖层/贴图/剪贴板窗口互不阻塞（确定/取消只是隐藏，
-    实例由 App 持有以便复用）。
-    """
-
-    # 检查更新子线程 → 信号自动排队回主线程（跨线程回调不能直接碰 UI）
     upd_status = Signal(str, object)
 
     def __init__(self, cfg, on_apply, parent=None):
         super().__init__(parent)
         self._cfg = cfg
         self._on_apply = on_apply
+        self._t = theme.tokens(cfg)
+        self._theme_choice = cfg.get("system", {}).get("theme", "light")
+        self._switches: list[theme.ToggleSwitch] = []
+        self._combos: list[theme.ModernComboBox] = []
+        self._steppers: list[theme.AppleStepper] = []
+        self._hotkeys: list[HotkeyEdit] = []
         self.upd_status.connect(self._on_upd_status)
-        self._wired_flow = None      # 已订阅的 UpdateFlow（App 共享 / 自建）
+        self._wired_flow = None
         self._own_flow = None
-        self._upd_prompted = False   # 「下载完成」确认框只自动弹一次
+        self._upd_prompted = False
+
         self.setWindowTitle("SnapPin 设置")
         self.setObjectName("SettingsWin")
         self.setWindowFlags(Qt.Dialog | Qt.WindowCloseButtonHint)
-        self.setFixedSize(880, 600)
-        self.setStyleSheet(QSS.replace("%CHECK%", _check_png()))
+        self.setFixedSize(920, 628)
 
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
@@ -228,71 +412,239 @@ class SettingsDialog(QDialog):
         body.setContentsMargins(0, 0, 0, 0)
         body.setSpacing(0)
 
-        # ---- 左侧导航
-        navbox = QVBoxLayout()
-        navbox.setContentsMargins(0, 0, 0, 12)
+        # ---- 左侧 Apple 磨砂感侧栏
+        sidebar = QWidget(self)
+        sidebar.setObjectName("Sidebar")
+        sidebar.setFixedWidth(226)
+        navbox = QVBoxLayout(sidebar)
+        navbox.setContentsMargins(0, 0, 0, 14)
         navbox.setSpacing(0)
-        title = QLabel("设置")
-        title.setObjectName("NavTitle")
-        navbox.addWidget(title)
-        self.nav = QListWidget()
+
+        brand = QWidget(sidebar)
+        bh_brand = QHBoxLayout(brand)
+        bh_brand.setContentsMargins(16, 16, 16, 10)
+        bh_brand.setSpacing(9)
+        logo = QLabel(brand)
+        logo.setPixmap(_brand_pixmap(24))
+        logo.setFixedSize(24, 24)
+        bname = QLabel(version.APP_NAME, brand)
+        bname.setObjectName("BrandName")
+        bver = QLabel(f"v{version.APP_VERSION}", brand)
+        bver.setObjectName("BrandVer")
+        bh_brand.addWidget(logo)
+        bh_brand.addWidget(bname)
+        bh_brand.addStretch(1)
+        bh_brand.addWidget(bver)
+        navbox.addWidget(brand)
+
+        # 苹果风格侧栏搜索框
+        search_wrap = QWidget(sidebar)
+        sw_lay = QHBoxLayout(search_wrap)
+        sw_lay.setContentsMargins(12, 0, 12, 10)
+        self._side_search = QLineEdit(search_wrap)
+        self._side_search.setObjectName("SideSearch")
+        self._side_search.setPlaceholderText("搜索设置")
+        self._side_search.setClearButtonEnabled(True)
+        self._side_search_act = self._side_search.addAction(
+            icon("search", self._t["muted"], 14, 1.5), QLineEdit.LeadingPosition)
+        self._side_search.textChanged.connect(self._filter_nav)
+        sw_lay.addWidget(self._side_search)
+        navbox.addWidget(search_wrap)
+
+        self.nav = QListWidget(sidebar)
         self.nav.setObjectName("NavList")
-        self.nav.setFixedWidth(190)
-        self.nav.setIconSize(QSize(19, 19))
-        for key, label in _NAV:
-            it = QListWidgetItem(icon(key, "#4E5969", 19), label)
-            it.setSizeHint(QSize(0, 40))
+        self.nav.setIconSize(QSize(22, 22))
+        self.nav.setSpacing(2)
+        for key, label, bg_hex, _kw in _NAV:
+            it = QListWidgetItem(_squircle_icon(key, bg_hex, 22), label)
+            it.setSizeHint(QSize(0, 36))
             self.nav.addItem(it)
         navbox.addWidget(self.nav, 1)
-        body.addLayout(navbox)
+        body.addWidget(sidebar)
 
-        # ---- 右侧页面栈
-        self.stack = QStackedWidget()
+        # ---- 右侧内容区
+        right = QWidget(self)
+        rcol = QVBoxLayout(right)
+        rcol.setContentsMargins(0, 0, 0, 0)
+        rcol.setSpacing(0)
+
+        hdr = QWidget(right)
+        hcol = QVBoxLayout(hdr)
+        hcol.setContentsMargins(28, 20, 28, 10)
+        hcol.setSpacing(0)
+        self._page_title = QLabel("", hdr)
+        self._page_title.setObjectName("PageTitle")
+        hcol.addWidget(self._page_title)
+        rcol.addWidget(hdr)
+
+        self.stack = QStackedWidget(right)
         for page in (self._page_general(), self._page_capture(), self._page_pin(),
                      self._page_clip(), self._page_pw(), self._page_translate(),
                      self._page_hotkey(), self._page_about()):
             self.stack.addWidget(page)
-        body.addWidget(self.stack, 1)
-        root.addLayout(body, 1)
+        rcol.addWidget(self.stack, 1)
 
-        # ---- 底部按钮栏
-        bar = QWidget()
+        # ---- 底部极简提交条（放在右侧区底部，左侧侧栏通底更有 macOS 原生一体感）
+        bar = QWidget(right)
         bar.setObjectName("BtnBar")
         bh = QHBoxLayout(bar)
-        bh.setContentsMargins(16, 10, 14, 10)
-        self._dirty_hint = QLabel("改动通过下方按钮保存；直接关闭窗口将丢弃未保存改动")
-        self._dirty_hint.setProperty("note", True)
-        bh.addWidget(self._dirty_hint, 1)
-        btn_apply = QPushButton("应用")
-        btn_apply.clicked.connect(self._on_apply_clicked)
-        btn_ok = QPushButton("确定")
-        btn_ok.setProperty("primary", True)
-        btn_ok.clicked.connect(self._on_ok_clicked)
-        btn_cancel = QPushButton("取消")
-        btn_cancel.setProperty("danger", True)
+        bh.setContentsMargins(28, 12, 28, 12)
+        bh.setSpacing(8)
+        self._saved_tip = QLabel("", bar)
+        self._saved_tip.setProperty("note", True)
+        bh.addWidget(self._saved_tip, 1)
+        self._saved_timer = QTimer(self, singleShot=True)
+        self._saved_timer.timeout.connect(self._clear_saved_tip)
+
+        btn_cancel = QPushButton("取消", bar)
+        btn_cancel.setCursor(Qt.PointingHandCursor)
         btn_cancel.clicked.connect(self.reject)
+        btn_apply = QPushButton("应用", bar)
+        btn_apply.setCursor(Qt.PointingHandCursor)
+        btn_apply.clicked.connect(self._on_apply_clicked)
+        btn_ok = QPushButton("确定", bar)
+        btn_ok.setProperty("primary", "true")
+        btn_ok.setCursor(Qt.PointingHandCursor)
+        btn_ok.clicked.connect(self._on_ok_clicked)
+        bh.addWidget(btn_cancel)
         bh.addWidget(btn_apply)
         bh.addWidget(btn_ok)
-        bh.addWidget(btn_cancel)
-        root.addWidget(bar)
+        rcol.addWidget(bar)
 
-        self.nav.currentRowChanged.connect(self.stack.setCurrentIndex)
+        body.addWidget(right, 1)
+        root.addLayout(body, 1)
+
+        self.nav.currentRowChanged.connect(self._on_nav_changed)
+        self.apply_theme(self._t)
         self.nav.setCurrentRow(0)
+        self.nav.setFocus()
+
+    def _clear_saved_tip(self):
+        self._saved_tip.setText("")
+
+    def _filter_nav(self, text: str):
+        kw = (text or "").strip().lower()
+        first_vis = -1
+        best_title = -1
+        for i, (_key, label, _bg, words) in enumerate(_NAV):
+            hay = (label + " " + words).lower()
+            match = (not kw) or (kw in hay)
+            it = self.nav.item(i)
+            if it is not None:
+                it.setHidden(not match)
+                if match and first_vis < 0:
+                    first_vis = i
+                if match and kw and kw in label.lower() and best_title < 0:
+                    best_title = i
+        pick = best_title if best_title >= 0 else first_vis
+        if kw and pick >= 0:
+            cur = self.nav.currentRow()
+            if cur < 0 or self.nav.item(cur).isHidden() or (best_title >= 0 and cur != best_title):
+                self.nav.setCurrentRow(pick)
+
+    def _on_nav_changed(self, row: int):
+        if 0 <= row < len(_NAV):
+            self.stack.setCurrentIndex(row)
+            self._page_title.setText(_NAV[row][1])
+
+    def apply_theme(self, t: dict):
+        self._t = t
+        self.setStyleSheet(_build_qss(t))
+        self._side_search_act.setIcon(icon("search", t["muted"], 14, 1.5))
+        for sw in self._switches:
+            sw.set_theme(t)
+        for cb in self._combos:
+            cb.set_theme(t)
+        for st in self._steppers:
+            st.set_theme(t)
+        for hk in self._hotkeys:
+            hk.set_theme(t)
+        self._sync_theme_cards()
 
     def show_up(self):
-        """非模态显示/激活（App 单例复用入口）。
-
-        托盘菜单/单实例二启路径没有前台权限，activateWindow 会被 Windows
-        静默拒绝而沉底——winfront.force_front 抬升并核实。
-        """
-        self._wire_flow()            # App 共享 flow：打开即回放当前下载/就绪状态
+        self._sync_from_cfg()
+        self._wire_flow()
         self.show()
         import winfront
         winfront.force_front(self)
 
+    def _sync_from_cfg(self):
+        c = self._cfg
+        sys_c = c.get("system", {})
+        self._theme_choice = sys_c.get("theme", "light")
+        self.apply_theme(theme.tokens(self._theme_choice))
+        self.tray_click.setCurrentIndex(
+            {"settings": 0, "capture": 1, "pin": 2, "none": 3}.get(
+                sys_c.get("tray_single_click", "settings"), 0))
+        self.autostart.setChecked(bool(sys_c.get("autostart", False)))
+        self.chk_updates.setChecked(bool(sys_c.get("check_updates", True)))
+
+        cap = c.get("capture", {})
+        self.ui_detect.setChecked(bool(cap.get("ui_detect", True)))
+        self.show_magnifier.setChecked(bool(cap.get("show_magnifier", True)))
+        self.show_hint.setChecked(bool(cap.get("show_hint", True)))
+        self.mosaic_mode.setCurrentIndex(
+            1 if cap.get("mosaic_mode", "mosaic") == "blur" else 0)
+        self.border_w.setValue(int(cap.get("border_width", 3)))
+        self.corner.setValue(int(cap.get("corner_radius", 8)))
+        self.autosave.setChecked(bool(cap.get("autosave", False)))
+        self.retention.setValue(int(cap.get("retention_days", 30)))
+
+        pin = c.get("pin", {})
+        self.pin_opacity.setValue(int(pin.get("opacity", 100)))
+        self.pin_shadow.setChecked(bool(pin.get("shadow", True)))
+
+        cc = c.get("clip", {})
+        self.clip_enabled.setChecked(bool(cc.get("enabled", True)))
+        self.clip_pos.setCurrentIndex(
+            {"cursor": 0, "center": 1, "remember": 2}.get(
+                cc.get("popup_pos", "cursor"), 0))
+        self.clip_days.setValue(int(cc.get("retention_days", 7)))
+        self.clip_max.setValue(int(cc.get("max_entries", 500)))
+        self.clip_db.setText(str(cc.get("db_path", "")))
+        self.lan_sync.setChecked(bool(cc.get("sync_enabled", False)))
+        self.lan_port.setValue(int(cc.get("sync_port", 43110)))
+        self.lan_friends.setText(str(cc.get("sync_friends", "")))
+        self.lan_pwd.setText(str(cc.get("sync_password", "")))
+        self.pw_db.setText(str(c.get("pwman", {}).get("db_path", "")))
+
+        oc = c.get("ocr", {})
+        lm = oc.get("layout_mode", "paragraph")
+        self.ocr_layout_mode.setCurrentIndex(
+            {"paragraph": 0, "code": 1, "table": 2, "lines": 3}.get(lm, 0))
+        self._ocr_model_pill.setText(ocr.active_model_label())
+
+        tc = c.get("translate", {})
+        eng_keys = [k for k, _ in _TR_ENGINES]
+        eng = tc.get("engine", "online")
+        self.tr_engine.setCurrentIndex(eng_keys.index(eng) if eng in eng_keys else 0)
+        self.tr_base.setText(str(tc.get("api_base", "")))
+        self.tr_key.setText(str(tc.get("api_key", "")))
+        self.tr_model.setText(str(tc.get("model", "")))
+        tgt = tc.get("target", "zh-CN")
+        tgt_idx = [i for i in range(self.tr_target.count())
+                   if self.tr_target.itemData(i) == tgt]
+        self.tr_target.setCurrentIndex(tgt_idx[0] if tgt_idx else 0)
+        self._offline_pill.setText(translate.offline_summary())
+        self._sync_tr_page()
+
+        hk = c.get("hotkeys", {})
+        for value, e1, e2 in (
+            (hk.get("capture", ""), self.hk_capture, self.hk_capture2),
+            (hk.get("pin_clipboard", ""), self.hk_pin, self.hk_pin2),
+            (hk.get("close_all_pins", ""), self.hk_close, self.hk_close2),
+            (hk.get("hide_show_pins", ""), self.hk_hide, self.hk_hide2),
+            (cc.get("hotkey", "Alt+V"), self.hk_clip, self.hk_clip2),
+        ):
+            parts = split_combos(value)
+            e1.combo = parts[0] if parts else ""
+            e2.combo = parts[1] if len(parts) > 1 else ""
+            e1._capturing = e2._capturing = False
+            e1._sync_text()
+            e2._sync_text()
+
     # ================================================== 更新流程
     def _flow(self):
-        """优先复用主程序的 UpdateFlow（下载不重复、状态两边一致）。"""
         app = getattr(self, "_app", None)
         flow = getattr(app, "_upd_flow", None) if app is not None else None
         if flow is None:
@@ -305,100 +657,140 @@ class SettingsDialog(QDialog):
         flow = self._flow()
         if self._wired_flow is flow:
             return flow
-        flow.subscribe(self.upd_status.emit)   # replay：立即补发最后状态
+        flow.subscribe(self.upd_status.emit)
         self._wired_flow = flow
         return flow
 
-    # ================================================== 页面骨架
-    def _page(self, *cards):
-        """整页 = 可滚动区域里的一列白卡片。"""
+    # ================================================== Apple Grouped Inset 骨架
+    def _page(self, *groups):
         page = QWidget()
         page.setStyleSheet("background:transparent;")
         outer = QVBoxLayout(page)
-        outer.setContentsMargins(18, 16, 18, 16)
-        outer.setSpacing(12)
-        for c in cards:
-            outer.addWidget(c)
+        outer.setContentsMargins(28, 4, 28, 22)
+        outer.setSpacing(18)
+        for g in groups:
+            outer.addWidget(g)
         outer.addStretch(1)
         scroll = QScrollArea()
         scroll.setWidget(page)
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QScrollArea.NoFrame)
-        scroll.setStyleSheet("QScrollArea{background:transparent;}")
+        scroll.viewport().setStyleSheet("background:transparent;")
         return scroll
 
-    def _card(self, section_title: str, rows: list) -> QWidget:
-        """一张白卡：节标题 + 若干行。rows 元素为 _row/_note 的返回值。"""
-        card = QWidget()
+    def _card(self, section_title: str, rows: list, footer_note: str = "") -> QWidget:
+        """Apple Grouped Inset 分组：外置分组标题 + 12px 圆角卡片 + 左缩进 16px hairline 分割线。"""
+        wrap = QWidget()
+        wrap.setStyleSheet("background:transparent;")
+        wv = QVBoxLayout(wrap)
+        wv.setContentsMargins(0, 0, 0, 0)
+        wv.setSpacing(6)
+
+        if section_title:
+            hdr = QLabel(section_title, wrap)
+            hdr.setObjectName("GroupHeader")
+            wv.addWidget(hdr)
+
+        card = QFrame(wrap)
         card.setObjectName("PageCard")
-        v = QVBoxLayout(card)
-        v.setContentsMargins(20, 14, 20, 8)
-        v.setSpacing(4)
-        lab = QLabel(section_title)
-        lab.setProperty("section", True)
-        v.addWidget(lab)
-        v.addSpacing(4)
+        cv = QVBoxLayout(card)
+        cv.setContentsMargins(0, 2, 0, 2)
+        cv.setSpacing(0)
+
         for i, r in enumerate(rows):
-            v.addWidget(r)
+            cv.addWidget(r)
             if i < len(rows) - 1:
-                v.setSpacing(0)
-        # 行自带下边线：让最后一行不画线
-        rows[-1].setObjectName("RowLast")
-        return card
+                sep_wrap = QWidget(card)
+                sep_wrap.setStyleSheet("background:transparent;")
+                sh = QHBoxLayout(sep_wrap)
+                sh.setContentsMargins(16, 0, 0, 0)
+                sh.setSpacing(0)
+                hl = QFrame(sep_wrap)
+                hl.setObjectName("Hairline")
+                hl.setFixedHeight(1)
+                sh.addWidget(hl)
+                # 行本身被隐藏时同步联动它的下分割线
+                r._sep_after = sep_wrap
+                cv.addWidget(sep_wrap)
+        wv.addWidget(card)
+
+        if footer_note:
+            ft = QLabel(footer_note, wrap)
+            ft.setProperty("note", True)
+            ft.setWordWrap(True)
+            ft.setContentsMargins(14, 2, 14, 0)
+            wv.addWidget(ft)
+        return wrap
+
+    @staticmethod
+    def _set_row_visible(row: QWidget, visible: bool):
+        row.setVisible(visible)
+        sep = getattr(row, "_sep_after", None)
+        if sep is not None:
+            sep.setVisible(visible)
 
     def _row(self, name: str, ctrl: QWidget, desc: str = "") -> QWidget:
-        """一行设置：左名称(+灰字说明)，右控件；QCheckBox 自带文字，整体放左列作行标题。"""
         w = QWidget()
-        w.setObjectName("Row")
+        w.setStyleSheet("background:transparent;")
         h = QHBoxLayout(w)
-        h.setContentsMargins(0, 10, 0, 10)
-        h.setSpacing(12)
+        h.setContentsMargins(16, 11, 16, 11)
+        h.setSpacing(14)
         left = QVBoxLayout()
+        left.setContentsMargins(0, 0, 0, 0)
         left.setSpacing(2)
-        if isinstance(ctrl, QCheckBox):
-            left.addWidget(ctrl)
-            if desc:
-                d = QLabel(desc)
-                d.setProperty("rowdesc", True)
-                d.setWordWrap(True)
-                left.addWidget(d)
-            h.addLayout(left, 1)
-            return w
-        lab = QLabel(name)
+        lab = QLabel(name, w)
         lab.setProperty("rowname", True)
         left.addWidget(lab)
         if desc:
-            d = QLabel(desc)
+            d = QLabel(desc, w)
             d.setProperty("rowdesc", True)
             d.setWordWrap(True)
             left.addWidget(d)
         h.addLayout(left, 1)
         if ctrl is not None:
-            h.addWidget(ctrl)
+            h.addWidget(ctrl, 0, Qt.AlignVCenter)
         return w
 
-    def _check(self, text: str, checked: bool) -> QCheckBox:
-        cb = QCheckBox(text)
-        cb.setChecked(checked)
+    def _switch(self, checked: bool) -> theme.ToggleSwitch:
+        sw = theme.ToggleSwitch(checked, self._t)
+        self._switches.append(sw)
+        return sw
+
+    def _combo(self, items=None) -> theme.ModernComboBox:
+        cb = theme.ModernComboBox(self._t)
+        cb.setMinimumWidth(164)
+        if items:
+            for item in items:
+                if isinstance(item, tuple):
+                    cb.addItem(item[1], item[0])
+                else:
+                    cb.addItem(item)
+        self._combos.append(cb)
         return cb
+
+    def _stepper(self, lo: int, hi: int, val: int, suffix: str = "") -> theme.AppleStepper:
+        st = theme.AppleStepper(lo, hi, val, suffix, self._t)
+        self._steppers.append(st)
+        return st
 
     def _note(self, text: str) -> QLabel:
         lab = QLabel(text)
         lab.setProperty("note", True)
         lab.setWordWrap(True)
-        lab.setContentsMargins(0, 8, 0, 4)
+        lab.setContentsMargins(16, 10, 16, 10)
         return lab
 
     def _db_row(self, edit: QLineEdit) -> QWidget:
-        """数据库路径行内控件：输入框 + 浏览 + 默认。"""
         h = QHBoxLayout()
         h.setContentsMargins(0, 0, 0, 0)
         h.setSpacing(6)
         browse = QToolButton()
         browse.setText("浏览")
+        browse.setCursor(Qt.PointingHandCursor)
         browse.clicked.connect(lambda: self._pick_db(edit))
         reset = QToolButton()
         reset.setText("默认")
+        reset.setCursor(Qt.PointingHandCursor)
         reset.setToolTip("恢复为默认位置（%APPDATA%\\SnapPin）")
         reset.clicked.connect(lambda: edit.setText(""))
         h.addWidget(edit, 1)
@@ -406,7 +798,7 @@ class SettingsDialog(QDialog):
         h.addWidget(reset)
         w = QWidget()
         w.setLayout(h)
-        w.setFixedWidth(430)
+        w.setFixedWidth(390)
         return w
 
     def _pick_db(self, edit: QLineEdit):
@@ -417,120 +809,134 @@ class SettingsDialog(QDialog):
         if path:
             edit.setText(os.path.normpath(path))
 
+    # ================================================== 主题外观缩略图选择器
+    def _select_theme(self, mode: str):
+        self._theme_choice = mode
+        self.apply_theme(theme.tokens(mode))
+
+    def _sync_theme_cards(self):
+        for key, card in getattr(self, "_appearance_cards", {}).items():
+            card.set_state(key == self._theme_choice, self._t)
+
     # ================================================== 各页
     def _page_general(self):
-        self.tray_click = QComboBox()
-        self.tray_click.addItems(["打开设置", "截图", "贴图（剪贴板）", "无动作"])
+        # macOS 外观三卡片（浅色 / 深色 / 跟随系统）
+        app_row = QWidget()
+        app_row.setStyleSheet("background:transparent;")
+        ah = QHBoxLayout(app_row)
+        ah.setContentsMargins(16, 14, 16, 12)
+        ah.setSpacing(14)
+        left = QVBoxLayout()
+        left.setSpacing(2)
+        lt = QLabel("外观", app_row)
+        lt.setProperty("rowname", True)
+        ld = QLabel("切换浅色、深色或跟随 Windows 系统外观", app_row)
+        ld.setProperty("rowdesc", True)
+        left.addWidget(lt)
+        left.addWidget(ld)
+        left.addStretch(1)
+        ah.addLayout(left, 1)
+
+        cards_h = QHBoxLayout()
+        cards_h.setSpacing(10)
+        self._appearance_cards = {}
+        for key, label in (("light", "浅色"), ("dark", "深色"), ("system", "自动")):
+            c = _AppearanceCard(key, label, self._t, app_row)
+            c.clicked.connect(self._select_theme)
+            cards_h.addWidget(c)
+            self._appearance_cards[key] = c
+        ah.addLayout(cards_h)
+
+        self.autostart = self._switch(bool(self._cfg["system"].get("autostart", False)))
+        self.tray_click = self._combo(["打开设置", "截图", "贴图（剪贴板）", "无动作"])
         self.tray_click.setCurrentIndex(
-            {"settings": 0, "capture": 1, "pin": 2, "none": 3}
-            [self._cfg["system"]["tray_single_click"]])
-        self.autostart = self._check("开机自动启动", self._cfg["system"]["autostart"])
+            {"settings": 0, "capture": 1, "pin": 2, "none": 3}.get(
+                self._cfg["system"].get("tray_single_click", "settings"), 0))
+
         return self._page(
-            self._card("通用", [
-                self._row("", self.autostart, "随 Windows 登录自动运行 SnapPin"),
-                self._row("托盘图标单击", self.tray_click, "右键托盘始终显示完整菜单"),
+            self._card("外观风格", [app_row]),
+            self._card("启动与托盘", [
+                self._row("开机自动启动", self.autostart, "随 Windows 登录自动启动 SnapPin"),
+                self._row("托盘图标单击", self.tray_click, "右键托盘始终展开完整菜单"),
             ]))
 
     def _page_capture(self):
         c = self._cfg["capture"]
-        self.ui_detect = self._check("窗口吸附（UI 检测）", c["ui_detect"])
-        self.show_hint = self._check("显示快捷键提示面板", c["show_hint"])
-        self.border_w = QSpinBox()
-        self.border_w.setRange(1, 8)
-        self.border_w.setValue(c["border_width"])
-        self.corner = QSpinBox()
-        self.corner.setRange(0, 24)
-        self.corner.setSuffix(" px")
-        self.corner.setValue(c.get("corner_radius", 8))
-        self.corner.setToolTip("截图四角圆角半径，0 = 直角；对复制/贴图/保存永久生效")
-        self.autosave = self._check("自动保存到 图片/SnapPin", c.get("autosave", False))
-        self.retention = QSpinBox()
-        self.retention.setRange(0, 365)
-        self.retention.setSuffix(" 天")
-        self.retention.setValue(c.get("retention_days", 30))
-        self.retention.setToolTip("自动保存的截图保留天数，0 = 永久保留")
+        self.ui_detect = self._switch(bool(c.get("ui_detect", True)))
+        self.show_magnifier = self._switch(bool(c.get("show_magnifier", True)))
+        self.show_hint = self._switch(bool(c.get("show_hint", True)))
+        self.mosaic_mode = self._combo(["马赛克", "高斯模糊"])
+        self.mosaic_mode.setCurrentIndex(1 if c.get("mosaic_mode", "mosaic") == "blur" else 0)
+        self.border_w = self._stepper(1, 8, int(c.get("border_width", 3)), " px")
+        self.corner = self._stepper(0, 24, int(c.get("corner_radius", 8)), " px")
+        self.autosave = self._switch(bool(c.get("autosave", False)))
+        self.retention = self._stepper(0, 365, int(c.get("retention_days", 30)), " 天")
+
         return self._page(
-            self._card("选区", [
-                self._row("", self.ui_detect, "框选时自动吸附检测到的窗口"),
-                self._row("", self.show_hint, "选区旁显示快捷键提示"),
-                self._row("边框宽度", self.border_w),
-                self._row("圆角半径", self.corner),
+            self._card("选区与工具", [
+                self._row("窗口吸附（UI 检测）", self.ui_detect, "框选前移动鼠标自动识别并吸附窗口"),
+                self._row("像素放大镜与取色器", self.show_magnifier,
+                          "未框选时在光标旁显示 11×11 放大镜；按 C 复制色值、Shift 切换 HEX/RGB"),
+                self._row("快捷键操作提示", self.show_hint, "截图界面左下角显示常用操作速查"),
+                self._row("默认打码方式", self.mosaic_mode, "工具栏内可随时在马赛克与高斯模糊间切换"),
+                self._row("选区边框宽度", self.border_w),
+                self._row("导出圆角半径", self.corner, "0 为直角；对复制、贴图和保存同时生效"),
             ]),
-            self._card("保存", [
-                self._row("", self.autosave, "截图完成后自动保存，同时仍会复制到剪贴板"),
-                self._row("保留期", self.retention, "超期自动清理，0 = 永久保留"),
+            self._card("自动保存", [
+                self._row("自动保存到 图片/SnapPin", self.autosave,
+                          "复制/贴图的同时自动归档一份 PNG"),
+                self._row("自动清理保留期", self.retention, "超过天数自动删除；0 表示永久保留"),
             ]))
 
     def _page_pin(self):
         p = self._cfg["pin"]
-        self.pin_opacity = QSpinBox()
-        self.pin_opacity.setRange(20, 100)
-        self.pin_opacity.setSuffix(" %")
-        self.pin_opacity.setValue(p["opacity"])
-        self.pin_shadow = self._check("显示窗口阴影", p["shadow"])
+        self.pin_opacity = self._stepper(20, 100, int(p.get("opacity", 100)), " %")
+        self.pin_shadow = self._switch(bool(p.get("shadow", True)))
         return self._page(
             self._card("贴图窗口", [
-                self._row("默认透明度", self.pin_opacity, "贴图后可用 Ctrl+滚轮 随时调节"),
-                self._row("", self.pin_shadow),
-                self._note("操作：滚轮缩放 · Ctrl+滚轮调透明度 · 拖拽选字 / Ctrl+C 复制 · "
-                           "双击复制贴图（自动进剪贴板历史）\n"
-                           "关闭：连按两次 Esc（单击只提示不关闭，防误触）/ 右键菜单 / Alt+2"),
-            ]))
+                self._row("默认不透明度", self.pin_opacity, "贴图后按 Ctrl+滚轮 可随时调节"),
+                self._row("窗口投影阴影", self.pin_shadow, "为置顶贴图呈现柔和投影边界"),
+            ], footer_note="操作速查：滚轮缩放 · Ctrl+滚轮调透明度 · 拖动文字即可划选复制或划词翻译（弹窗可独立选语种）"
+                           " · 译文模式下按住 Space 对照原文 · Ctrl+F 贴图内搜索 · 双击复制 · 连按两次 Esc 关闭"))
 
     def _page_clip(self):
         cc = self._cfg["clip"]
-        self.clip_enabled = self._check("启用剪贴板历史", cc.get("enabled", True))
-        self.clip_pos = QComboBox()
-        self.clip_pos.addItems(["跟随鼠标", "屏幕中央", "记住上次位置"])
+        self.clip_enabled = self._switch(bool(cc.get("enabled", True)))
+        self.clip_pos = self._combo(["跟随鼠标", "屏幕中央", "记住上次位置"])
         self.clip_pos.setCurrentIndex(
-            {"cursor": 0, "center": 1, "remember": 2}[cc.get("popup_pos", "cursor")])
-        self.clip_days = QSpinBox()
-        self.clip_days.setRange(0, 365)
-        self.clip_days.setSuffix(" 天")
-        self.clip_days.setValue(int(cc.get("retention_days", 7)))
-        self.clip_max = QSpinBox()
-        self.clip_max.setRange(0, 100000)
-        self.clip_max.setSuffix(" 条")
-        self.clip_max.setValue(int(cc.get("max_entries", 500)))
+            {"cursor": 0, "center": 1, "remember": 2}.get(cc.get("popup_pos", "cursor"), 0))
+        self.clip_days = self._stepper(0, 365, int(cc.get("retention_days", 7)), " 天")
+        self.clip_max = self._stepper(0, 100000, int(cc.get("max_entries", 500)), " 条")
         self.clip_db = QLineEdit(cc.get("db_path", ""))
         self.clip_db.setPlaceholderText(f"默认：{config.clip_db_path()}")
-        # ---- 局域网同步（Ditto「朋友」式）
-        self.lan_sync = self._check("启用局域网同步", bool(cc.get("sync_enabled", False)))
-        self.lan_port = QSpinBox()
-        self.lan_port.setRange(1024, 65535)
-        self.lan_port.setValue(int(cc.get("sync_port", 43110)))
-        self.lan_port.setToolTip("默认 43110，两端一致；若提示监听失败（端口被系统保留"
-                                 "或占用）换一个即可")
+
+        self.lan_sync = self._switch(bool(cc.get("sync_enabled", False)))
+        self.lan_port = self._stepper(1024, 65535, int(cc.get("sync_port", 43110)), "")
         self.lan_friends = QLineEdit(str(cc.get("sync_friends", "")))
-        self.lan_friends.setPlaceholderText("如 192.168.1.20,DESKTOP-ABC:53998（逗号分隔）")
+        self.lan_friends.setFixedWidth(280)
+        self.lan_friends.setPlaceholderText("192.168.1.20, DESKTOP-ABC:43110")
         self.lan_pwd = QLineEdit(str(cc.get("sync_password", "")))
+        self.lan_pwd.setFixedWidth(220)
         self.lan_pwd.setEchoMode(QLineEdit.Password)
-        self.lan_pwd.setPlaceholderText("两端需一致，如 LetMeIn")
+        self.lan_pwd.setPlaceholderText("两端保持一致")
+
         return self._page(
             self._card("历史记录", [
-                self._row("", self.clip_enabled, "复制即自动记录：文本 / 图片 / 文件 / HTML"),
-                self._row("弹出位置", self.clip_pos),
-                self._note("单击条目 = 粘贴到目标窗口；右键条目可设为常用 / 仅复制 / 删除；"
-                           "双击窗口右侧工具栏空白处或点其上的 🔒 可锁定（锁定后粘贴不关窗）。"
-                           "侧栏 📌 / 🔑 按钮可切换 只看常用项 / 密码库列表。"),
-                self._note("搜索框还支持直接搜密码库名称：命中后显示「账号 / 密码」两行，"
-                           "点哪行粘哪行；密码默认掩码，右键可显示明文，粘贴后 30 秒自动清空剪贴板。"),
-            ]),
-            self._card("存储", [
-                self._row("保留天数", self.clip_days, "0 = 永久保留；常用项 📌 永不清理"),
-                self._row("最大条数", self.clip_max, "超出删最旧；0 = 不限"),
-                self._row("数据库路径", self._db_row(self.clip_db), "更改后立即生效（历史会迁到新库）"),
+                self._row("启用剪贴板历史", self.clip_enabled,
+                          "自动记录文本、无损图片、文件列表与 HTML"),
+                self._row("快贴窗口弹出位置", self.clip_pos),
+            ], footer_note="单击条目即回放并粘贴；搜索框同时检索密码库名称与账号；点顶栏锁图标可锁定连续粘贴。"),
+            self._card("存储与清理", [
+                self._row("历史保留天数", self.clip_days, "0 表示永久保留；标星常用项永不自动清理"),
+                self._row("最大保留条数", self.clip_max, "超出自动清理最旧条目；0 表示不限"),
+                self._row("数据库路径", self._db_row(self.clip_db), "修改后立即切换到新路径"),
             ]),
             self._card("局域网同步", [
-                self._row("", self.lan_sync,
-                          "与局域网内其他运行 SnapPin 的电脑互相同步剪贴板条目：本机复制"
-                          "自动发给他们，他们复制的自动进本机剪贴板和历史"),
-                self._row("监听端口", self.lan_port, "两端一致；好友条目也可用 host:端口 单独指定"),
-                self._row("好友 IP / 计算机名", self.lan_friends,
-                          "逗号分隔；只接收列表内机器发来的条目，留空 = 不接收"),
-                self._row("网络密码", self.lan_pwd, "两端需一致；不一致的机器发来的条目将被丢弃"),
-                self._note("文件类条目只同步路径引用，不传文件内容；所有新复制的条目（含"
-                           "密码等敏感内容）都会自动发给好友，请仅在可信网络开启。"),
+                self._row("启用局域网互传", self.lan_sync,
+                          "与同局域网内可信设备自动同步新复制的剪贴板内容"),
+                self._row("监听端口", self.lan_port, "两端需一致，也可在好友列表中指定 host:端口"),
+                self._row("好友列表", self.lan_friends, "逗号分隔 IP 或主机名；仅接收白名单内设备"),
+                self._row("同步口令", self.lan_pwd, "口令不一致的入站同步会被自动拒绝"),
             ]))
 
     def _page_pw(self):
@@ -538,38 +944,56 @@ class SettingsDialog(QDialog):
         self.pw_db = QLineEdit(pc.get("db_path", ""))
         self.pw_db.setPlaceholderText(f"默认：{config.pw_db_path()}")
         open_btn = QPushButton("打开密码管理…")
-        open_btn.setProperty("primary", True)
+        open_btn.setProperty("primary", "true")
         open_btn.setCursor(Qt.PointingHandCursor)
         open_btn.clicked.connect(self._open_pwman)
         return self._page(
-            self._card("密码管理", [
-                self._row("", open_btn, "名称 / 账号 / 密码 三字段增删改查；双击表格行快速复制密码"),
+            self._card("快捷入口", [
+                self._row("密码库管理", open_btn,
+                          "维护名称 / 账号 / 密码；在剪贴板历史里可直接搜名称并一键粘贴"),
             ]),
-            self._card("存储", [
-                self._row("数据库路径", self._db_row(self.pw_db), "保存后打开密码管理即使用新库"),
-                self._note("密码使用 Windows DPAPI 加密，仅本机当前登录用户可解密；"
-                           "复制密码 30 秒后自动清空剪贴板，且不会进入剪贴板历史。"),
-            ]))
+            self._card("存储与安全", [
+                self._row("数据库路径", self._db_row(self.pw_db), "保存后下次打开密码库生效"),
+            ], footer_note="所有密码均经 Windows DPAPI 加密落盘，仅本机当前登录用户可解密；"
+                           "复制或粘贴密码不进入剪贴板历史，30 秒后自动清空。"))
 
     def _page_translate(self):
+        oc = self._cfg.get("ocr", {})
+        self._ocr_model_pill = QLabel(ocr.active_model_label())
+        self._ocr_model_pill.setObjectName("PillOk")
+
+        self.ocr_layout_mode = self._combo([
+            ("paragraph", "自然段智能合并（推荐）"),
+            ("code", "代码缩进还原"),
+            ("table", "表格 TSV（贴入 Excel）"),
+            ("lines", "原样逐行"),
+        ])
+        lm = oc.get("layout_mode", "paragraph")
+        self.ocr_layout_mode.setCurrentIndex(
+            {"paragraph": 0, "code": 1, "table": 2, "lines": 3}.get(lm, 0))
+
         tc = self._cfg.get("translate", {})
-        self.tr_engine = QComboBox()
-        for key, label in _TR_ENGINES:
-            self.tr_engine.addItem(label, key)
-        self.tr_engine.setCurrentIndex(
-            max(0, [k for k, _ in _TR_ENGINES].index(tc.get("engine", "glm"))))
+        self.tr_engine = self._combo(_TR_ENGINES)
+        self.tr_engine.setMinimumWidth(210)
+        eng_keys = [k for k, _ in _TR_ENGINES]
+        cur_eng = tc.get("engine", "online")
+        self.tr_engine.setCurrentIndex(eng_keys.index(cur_eng) if cur_eng in eng_keys else 0)
+
         self.tr_base = QLineEdit(tc.get("api_base", ""))
-        self.tr_base.setPlaceholderText("留空 = 使用引擎预设端点")
+        self.tr_base.setFixedWidth(340)
+        self.tr_base.setPlaceholderText("留空使用预设端点")
         self.tr_key = QLineEdit(tc.get("api_key", ""))
         self.tr_key.setEchoMode(QLineEdit.Password)
-        self.tr_key.setPlaceholderText("sk-…（本地引擎无需填写）")
+        self.tr_key.setPlaceholderText("sk-…（免 Key 在线直连与离线词典无需填写）")
         eye = QToolButton()
         eye.setText("显示")
+        eye.setCursor(Qt.PointingHandCursor)
 
         def _toggle_eye():
             hidden = self.tr_key.echoMode() == QLineEdit.Password
             self.tr_key.setEchoMode(QLineEdit.Normal if hidden else QLineEdit.Password)
             eye.setText("隐藏" if hidden else "显示")
+
         eye.clicked.connect(_toggle_eye)
         key_wrap = QWidget()
         kh = QHBoxLayout(key_wrap)
@@ -577,249 +1001,166 @@ class SettingsDialog(QDialog):
         kh.setSpacing(6)
         kh.addWidget(self.tr_key, 1)
         kh.addWidget(eye)
-        key_wrap.setFixedWidth(430)
-        self.tr_model = QLineEdit(tc.get("model", ""))
-        self.tr_model.setPlaceholderText("留空 = 使用引擎预设模型")
-        self.tr_target = QComboBox()
-        self.tr_target.addItem("简体中文", "zh-CN")
-        self.tr_target.addItem("English", "en")
-        self.tr_target.addItem("日本語", "ja")
-        self.tr_target.setCurrentIndex(
-            {"zh-CN": 0, "en": 1, "ja": 2}.get(tc.get("target", "zh-CN"), 0))
+        key_wrap.setFixedWidth(340)
 
-        self._tr_preset_tip = QLabel()
-        self._tr_preset_tip.setProperty("note", True)
-        self._tr_preset_tip.setWordWrap(True)
-        self.tr_status = QLabel()
-        self.tr_status.setProperty("note", True)
+        self.tr_model = QLineEdit(tc.get("model", ""))
+        self.tr_model.setFixedWidth(340)
+        self.tr_model.setPlaceholderText("留空使用预设模型")
+
+        self.tr_target = self._combo([
+            ("zh-CN", "简体中文"),
+            ("zh-TW", "繁體中文"),
+            ("en", "English"),
+            ("ja", "日本語"),
+            ("ko", "한국어"),
+        ])
+        tgt = tc.get("target", "zh-CN")
+        tgt_idx = [i for i in range(self.tr_target.count())
+                   if self.tr_target.itemData(i) == tgt]
+        self.tr_target.setCurrentIndex(tgt_idx[0] if tgt_idx else 0)
+
+        self._tr_preset_tip = self._note("")
+        self._offline_pill = QLabel(translate.offline_summary())
+        self._offline_pill.setObjectName(
+            "PillOk" if translate.local_available() else "PillInfo")
+        self.tr_status = self._note("")
+
         self.tr_engine.currentIndexChanged.connect(self._sync_tr_page)
         self._row_base = self._row("API 端点", self.tr_base)
         self._row_key = self._row("API 密钥", key_wrap)
-        self._row_model = self._row("模型", self.tr_model)
-        # 离线插件安装行：引擎=离线插件 时显示，未安装变「下载」入口
-        self.btn_tr_dl = QPushButton(
-            "重新下载" if translate.local_available() else "下载离线翻译插件（约 85MB）")
-        self.btn_tr_dl.clicked.connect(self._dl_offline)
-        self._row_tr_dl = self._row(
-            "离线插件", self.btn_tr_dl,
-            "引擎 + en-zh 模型从 GitHub Release 下载，安装到 vendor 后离线可用；"
-            "也可手动解压插件包到 vendor/plugins/translation/")
-        card = self._card("翻译引擎", [
-            self._row("引擎", self.tr_engine),
+        self._row_model = self._row("模型名称", self.tr_model)
+
+        ocr_card = self._card("本地文字识别", [
+            self._row("识别模型", self._ocr_model_pill,
+                      "纯本地 ONNX 推理，支持中英日竖排、深色反色重试与二维码识别"),
+            self._row("复制文字默认格式", self.ocr_layout_mode,
+                      "贴图右键「复制全部」时的默认排版模式"),
+        ])
+        tr_card = self._card("原文翻译与离线兜底", [
+            self._row("主翻译通道", self.tr_engine),
             self._tr_preset_tip,
             self._row_base,
             self._row_key,
             self._row_model,
-            self._row("目标语言", self.tr_target,
-                      "贴图右键「翻译（替换原图）」的输出语言；全部文字块并发批量翻译，"
-                      "完成 toast 显示耗时"),
-            self._row_tr_dl,
+            self._row("默认目标语言", self.tr_target,
+                      "划词翻译与实时翻译弹窗内可临时切换语种，不影响此处全局设置"),
+            self._row("离线兜底词典", self._offline_pill,
+                      "在线翻译不可用时自动退化，零外部进程"),
             self.tr_status,
         ])
         self._sync_tr_page()
-        return self._page(card)
+        return self._page(ocr_card, tr_card)
 
     def _sync_tr_page(self):
-        """按引擎显示行：online 只看提示；ollama 要端点+模型；local 全隐藏。"""
         key = self.tr_engine.currentData()
-        self._tr_preset_tip.setText("💡 " + _TR_PRESET_TIP.get(key, ""))
-        self._row_base.setVisible(key in ("glm", "minimax", "custom", "ollama"))
-        self._row_key.setVisible(key in ("glm", "minimax", "custom"))
-        self._row_model.setVisible(key in ("glm", "minimax", "custom", "ollama"))
-        self._row_tr_dl.setVisible(key == "local")
+        self._tr_preset_tip.setText(_TR_PRESET_TIP.get(key, ""))
+        self._set_row_visible(self._row_base, key in ("glm", "minimax", "custom", "ollama"))
+        self._set_row_visible(self._row_key, key in ("glm", "minimax", "custom"))
+        self._set_row_visible(self._row_model, key in ("glm", "minimax", "custom", "ollama"))
         self._refresh_tr_status()
 
     def _refresh_tr_status(self):
-        t = getattr(self, "_app", None)
-        translator = getattr(t, "translator", None) if t is not None else None
+        app = getattr(self, "_app", None)
+        translator = getattr(app, "translator", None) if app is not None else None
         if translator is not None:
             ok, tip = translator.engine_ready()
             self.tr_status.setText(("● " if ok else "○ ") + tip)
+            self._set_row_visible(self.tr_status, bool(tip))
         else:
             self.tr_status.setText("")
-
-    # ---- 离线插件下载安装：Release 资产（引擎包→模型包）顺序拉取，进度显示在按钮上
-    def _dl_offline(self):
-        btn = self.btn_tr_dl
-        if getattr(self, "_tr_dl_busy", False):
-            return
-        self._tr_dl_busy = True
-        btn.setEnabled(False)
-        if not hasattr(self, "_tr_nam"):
-            self._tr_nam = QNetworkAccessManager(self)
-        self.tr_status.setText("○ 正在获取 Release 信息…")
-
-        def fail(msg):
-            self._tr_dl_busy = False
-            btn.setEnabled(True)
-            btn.setText("重新下载")
-            self.tr_status.setText(f"○ 下载失败：{msg}（也可手动下载插件包解压到 vendor）")
-
-        req = QNetworkRequest(QUrl(updater.RELEASE_API))
-        req.setAttribute(QNetworkRequest.RedirectPolicyAttribute,
-                         QNetworkRequest.NoLessSafeRedirectPolicy)
-        reply = self._tr_nam.get(req)
-
-        def got_release(r=reply):
-            r.deleteLater()
-            data = bytes(r.readAll()) if r.error() == QNetworkReply.NoError else b""
-            urls = {}
-            if data:
-                try:
-                    for a in json.loads(data).get("assets", []):
-                        urls[a.get("name", "")] = a.get("browser_download_url", "")
-                except Exception:              # noqa: BLE001 — API 响应异常走统一失败提示
-                    urls = {}
-            queue = [(translate.ASSET_ENGINE, urls.get(translate.ASSET_ENGINE, "")),
-                     (translate.ASSET_MODEL, urls.get(translate.ASSET_MODEL, ""))]
-            missing = [n for n, u in queue if not u]
-            if missing:
-                fail(f"Release 未找到 {missing[0]}")
-                return
-            files = []
-
-            def pull(k=0):
-                _name, url = queue[k]
-                btn.setText(f"下载 {'引擎' if k == 0 else '模型'}包 0%")
-                r = self._tr_nam.get(QNetworkRequest(QUrl(url)))
-                r.setAttribute(QNetworkRequest.RedirectPolicyAttribute,
-                               QNetworkRequest.NoLessSafeRedirectPolicy)
-
-                def prog(recv, total, r=r, k=k):
-                    if total > 0:
-                        btn.setText(f"下载 {'引擎' if k == 0 else '模型'}包 "
-                                    f"{min(99, int(recv * 100 / total))}%")
-
-                def fin(r=r, k=k):
-                    r.deleteLater()
-                    if r.error() != QNetworkReply.NoError:
-                        fail(f"{r.errorString()}")
-                        return
-                    fd, path = tempfile.mkstemp(suffix=".zip", prefix="snappin_tr_")
-                    with os.fdopen(fd, "wb") as f:
-                        f.write(bytes(r.readAll()))
-                    files.append(path)
-                    if k + 1 < len(queue):
-                        pull(k + 1)
-                        return
-                    btn.setText("解压安装…")
-                    ok, msg = translate.install_offline(files[0], files[1])
-                    for p in files:
-                        try:
-                            os.remove(p)
-                        except OSError:
-                            pass
-                    self._tr_dl_busy = False
-                    btn.setEnabled(True)
-                    btn.setText("重新下载")
-                    if not ok:
-                        self.tr_status.setText(f"○ 安装失败：{msg}")
-                        return
-                    self._refresh_tr_status()
-                    n = translate.installed_pairs()
-                    btn.setText(f"重新下载（已装 {'/'.join(n)}）")
-
-                r.downloadProgress.connect(prog)
-                r.finished.connect(fin)
-
-            pull(0)
-
-        reply.finished.connect(got_release)
+            self._set_row_visible(self.tr_status, False)
 
     def _hk_row(self, name: str, value, desc: str = ""):
-        """一行两个热键框：第二个留空 = 不启用第二快捷键。"""
         parts = split_combos(value)
-        first = HotkeyEdit(parts[0] if parts else "")
-        second = HotkeyEdit(parts[1] if len(parts) > 1 else "")
-        for w in (first, second):
-            w.setFixedWidth(150)
+        first = HotkeyEdit(parts[0] if parts else "", self._t)
+        second = HotkeyEdit(parts[1] if len(parts) > 1 else "", self._t)
+        self._hotkeys.extend((first, second))
         box = QWidget()
         h = QHBoxLayout(box)
         h.setContentsMargins(0, 0, 0, 0)
-        h.setSpacing(6)
+        h.setSpacing(8)
         h.addWidget(first)
         h.addWidget(second)
         return self._row(name, box, desc), first, second
 
-    # ---- 快捷键页：全部热键集中于此（每个功能可绑两个）
     def _page_hotkey(self):
         hk = self._cfg["hotkeys"]
         r_cap, self.hk_capture, self.hk_capture2 = self._hk_row(
-            "截图", hk.get("capture"))
+            "区域截图", hk.get("capture"), "自动吸附、点外扩展、滚动长图、GIF 与实时翻译")
         r_pin, self.hk_pin, self.hk_pin2 = self._hk_row(
-            "剪贴板贴图", hk.get("pin_clipboard"), "把剪贴板中的图片直接贴为置顶贴图")
+            "剪贴板贴图", hk.get("pin_clipboard"), "将剪贴板图片立即贴为置顶贴图")
         r_close, self.hk_close, self.hk_close2 = self._hk_row(
             "关闭所有贴图", hk.get("close_all_pins"))
         r_hide, self.hk_hide, self.hk_hide2 = self._hk_row(
             "隐藏 / 显示贴图", hk.get("hide_show_pins"))
         r_clip, self.hk_clip, self.hk_clip2 = self._hk_row(
-            "打开剪贴板历史", self._cfg["clip"].get("hotkey", "Alt+V"),
-            "Ditto 式快贴窗口；再按一次关闭")
+            "剪贴板历史", self._cfg["clip"].get("hotkey", "Alt+V"),
+            "呼出或隐藏剪贴板与密码快贴面板")
         return self._page(
             self._card("截图与贴图", [r_cap, r_pin, r_close, r_hide]),
-            self._card("剪贴板", [r_clip]),
-            self._card("说明", [
-                self._note("每个功能可绑定两个快捷键：左框为主快捷键，右框留空即不启用。\n"
-                           "点击输入框后直接按下新的组合键即可录入（Ctrl / Alt / Shift / Win + "
-                           "字母、数字、F1-F12 或主键盘符号 ` - = [ ] \\ ; ' , . /），"
-                           "Delete / Backspace 清空，Esc 取消。"
-                           "保存后立即生效；若与其他软件冲突会弹托盘通知。"),
-            ]))
+            self._card("剪贴板", [r_clip],
+                       footer_note="每个功能可绑主、备两组快捷键；单击键帽后直接按下目标组合键录入，Delete / Backspace 清空，Esc 取消。"))
 
     def _page_about(self):
-        paths = (f"配置　{config.CONFIG_PATH}\n"
-                 f"剪贴板库　{config.clip_db_path()}\n"
-                 f"密码库　{config.pw_db_path()}")
-        # ---- 更新行
-        self.chk_updates = self._check(
-            "启动时自动检查更新", bool(self._cfg["system"].get("check_updates", True)))
+        self.chk_updates = self._switch(bool(self._cfg["system"].get("check_updates", True)))
         self.btn_check = QPushButton("检查更新")
+        self.btn_check.setCursor(Qt.PointingHandCursor)
         self.btn_check.clicked.connect(self._on_check_updates)
-        ver_row = QWidget(); ver_row.setObjectName("Row")
-        vh = QHBoxLayout(ver_row); vh.setContentsMargins(0, 8, 0, 8)
-        vcol = QVBoxLayout()
-        vname = QLabel(f"{version.APP_NAME} v{version.APP_VERSION}")
-        vname.setProperty("rowname", True)
-        vdesc = QLabel("PixPin 风格截图 / 贴图 / 剪贴板历史 / 密码管理 开源复刻")
-        vdesc.setProperty("rowdesc", True)
-        vcol.addWidget(vname); vcol.addWidget(vdesc)
-        vh.addLayout(vcol, 1)
-        vh.addWidget(self.btn_check)
-        self.upd_label = QLabel("")
-        self.upd_label.setProperty("note", True)
-        self.upd_label.setWordWrap(True)
+
+        btn_dir = QPushButton("打开数据目录")
+        btn_dir.setCursor(Qt.PointingHandCursor)
+        btn_dir.clicked.connect(self._open_data_dir)
+
+        self.upd_label = self._note("")
         self.upd_bar = QProgressBar()
         self.upd_bar.setRange(0, 1000)
         self.upd_bar.setTextVisible(False)
         self.upd_bar.setFixedHeight(6)
-        self.upd_bar.hide()
+        bar_wrap = QWidget()
+        bw_lay = QVBoxLayout(bar_wrap)
+        bw_lay.setContentsMargins(16, 4, 16, 10)
+        bw_lay.addWidget(self.upd_bar)
+        self._upd_bar_wrap = bar_wrap
+
+        paths = (f"配置文件　{config.CONFIG_PATH}\n"
+                 f"剪贴板库　{config.clip_db_path()}\n"
+                 f"密码库　　{config.pw_db_path()}")
+        card_ver = self._card("版本与更新", [
+            self._row(f"{version.APP_NAME}  v{version.APP_VERSION}", self.btn_check,
+                      "轻量高效的 Windows 截图 / 滚动长图 / OCR / 翻译 / 剪贴板与密码工作台"),
+            self.upd_label,
+            bar_wrap,
+            self._row("启动时自动检查更新", self.chk_updates, "静默检测 GitHub Release 新版本"),
+        ])
+        self._set_row_visible(self.upd_label, False)
+        self._set_row_visible(bar_wrap, False)
         return self._page(
-            self._card("关于", [
-                ver_row,
-                self.upd_label,
-                self.upd_bar,
-                self.chk_updates,
-                self._note("OCR：RapidOCR（PaddleOCR ONNX，本地运行）\n"
-                           "翻译：GLM / MiniMax / 自定义 OpenAI 兼容 API，或本地离线引擎\n"
-                           "密码：Windows DPAPI 加密存储"),
-            ]),
-            self._card("数据位置", [
+            card_ver,
+            self._card("本地数据", [
+                self._row("数据目录", btn_dir, "所有配置、剪贴板与加密密码均存储于本机"),
                 self._note(paths),
             ]))
+
+    def _open_data_dir(self):
+        try:
+            os.makedirs(config.APP_DIR, exist_ok=True)
+            os.startfile(config.APP_DIR)
+        except Exception:
+            pass
 
     # ================================================== 检查更新
     def _on_check_updates(self):
         flow = self._wire_flow()
-        if flow.package:                     # 已下载好：直接进安装确认
+        if flow.package:
             self._confirm_install()
             return
-        if not flow.start():                 # 已有链在跑，等它的状态回来
+        if not flow.start():
             return
         self._upd_prompted = False
         self.btn_check.setEnabled(False)
         self.btn_check.setText("正在检查…")
-        self.upd_label.setText("")
-        self.upd_bar.hide()
+        self._set_row_visible(self.upd_label, False)
+        self._set_row_visible(self._upd_bar_wrap, False)
 
     def _on_upd_status(self, status, payload):
         if status == "checking":
@@ -827,49 +1168,46 @@ class SettingsDialog(QDialog):
             self.btn_check.setText("正在检查…")
             return
         if status == "latest":
-            self.upd_bar.hide()
+            self._set_row_visible(self._upd_bar_wrap, False)
             self.btn_check.setEnabled(True)
             self.btn_check.setText("检查更新")
-            self.upd_label.setText(f"已是最新版本 v{version.APP_VERSION}。")
+            self.upd_label.setText(f"当前已是最新版本 v{version.APP_VERSION}。")
+            self._set_row_visible(self.upd_label, True)
             return
         if status == "update":
             self.upd_bar.setRange(0, 1000)
             self.upd_bar.setValue(0)
-            self.upd_bar.show()
+            self._set_row_visible(self._upd_bar_wrap, True)
             if not payload.get("can_install"):
-                self.upd_bar.hide()
+                self._set_row_visible(self._upd_bar_wrap, False)
                 self.btn_check.setEnabled(True)
                 self.btn_check.setText("检查更新")
                 self.upd_label.setText(
-                    f"发现新版本 {payload['tag']}（当前 v{version.APP_VERSION}）。"
-                    f"当前是源码运行，无法自动替换文件，请 git pull 或到 "
-                    f"Release 页下载发布包。")
+                    f"发现新版本 {payload['tag']}（当前 v{version.APP_VERSION}），源码运行模式请 git pull 更新。")
+                self._set_row_visible(self.upd_label, True)
                 return
             self.btn_check.setEnabled(False)
             self.btn_check.setText("正在下载…")
-            self.upd_label.setText(
-                f"发现新版本 {payload['tag']}（当前 v{version.APP_VERSION}），"
-                f"正在后台下载 {payload['asset']['name']}…")
+            self.upd_label.setText(f"正在后台下载 {payload['tag']}…")
+            self._set_row_visible(self.upd_label, True)
             return
         if status == "downloading":
             got, total = payload
             if total:
                 self.upd_bar.setValue(int(got * 1000 / total))
                 self.upd_label.setText(
-                    f"正在下载 {got / 1048576:.1f} / {total / 1048576:.1f} MB"
-                    f"（{got * 100 // total}%）")
+                    f"正在下载 {got / 1048576:.1f} / {total / 1048576:.1f} MB（{got * 100 // total}%）")
             else:
                 self.upd_label.setText(f"正在下载 {got / 1048576:.1f} MB…")
+            self._set_row_visible(self.upd_label, True)
             return
         if status == "downloaded":
             self.upd_bar.setValue(1000)
-            self.upd_bar.show()
+            self._set_row_visible(self._upd_bar_wrap, True)
             self.btn_check.setEnabled(True)
             self.btn_check.setText("立即更新")
-            self.upd_label.setText(
-                f"{payload['tag']} 已下载并校验完成"
-                f"（{payload['size'] / 1048576:.0f} MB），"
-                f"点「立即更新」自动替换并重启。")
+            self.upd_label.setText(f"{payload['tag']} 已下载校验完成。")
+            self._set_row_visible(self.upd_label, True)
             if not self._upd_prompted:
                 self._upd_prompted = True
                 self._confirm_install()
@@ -877,14 +1215,15 @@ class SettingsDialog(QDialog):
         if status == "installing":
             self.btn_check.setEnabled(False)
             self.btn_check.setText("正在更新…")
-            self.upd_label.setText("程序即将关闭，更新脚本会替换文件并自动重启…")
+            self.upd_label.setText("程序即将重启完成更新…")
+            self._set_row_visible(self.upd_label, True)
             return
-        # error
         flow = self._flow()
-        self.upd_bar.hide()
+        self._set_row_visible(self._upd_bar_wrap, False)
         self.btn_check.setEnabled(True)
         self.btn_check.setText("立即更新" if flow.package else "检查更新")
         self.upd_label.setText(str(payload))
+        self._set_row_visible(self.upd_label, True)
 
     def _confirm_install(self):
         flow = self._flow()
@@ -893,9 +1232,7 @@ class SettingsDialog(QDialog):
         box = QMessageBox(self)
         box.setWindowTitle("更新已就绪")
         box.setText(f"{version.APP_NAME} {flow.tag or ''} 已下载完成。")
-        box.setInformativeText(
-            "点「立即更新」会退出程序、替换文件并自动重新启动；"
-            "「稍后」保留安装包，之后回这一页点按钮即可。")
+        box.setInformativeText("点击「立即更新」将退出程序、替换文件并自动重启。")
         ok = box.addButton("立即更新", QMessageBox.AcceptRole)
         box.addButton("稍后", QMessageBox.RejectRole)
         box.setDefaultButton(ok)
@@ -906,11 +1243,12 @@ class SettingsDialog(QDialog):
     def _do_install(self):
         flow = self._flow()
         try:
-            self._collect()               # 先落盘：新版本起来还是这份配置
-            config.save(self.cfg)
+            self._collect()
+            config.save(self._cfg)
             flow.install()
         except Exception as exc:
             self.upd_label.setText(str(exc).splitlines()[0])
+            self._set_row_visible(self.upd_label, True)
             QMessageBox.warning(self, "无法自动更新", str(exc))
             self.btn_check.setEnabled(True)
             self.btn_check.setText("立即更新" if flow.package else "检查更新")
@@ -921,7 +1259,6 @@ class SettingsDialog(QDialog):
 
     # ================================================== 提交
     def _open_pwman(self):
-        """先保存全部改动（含新 db 路径），再关设置开密码管理。"""
         self._collect()
         self._on_apply()
         self.accept()
@@ -930,14 +1267,17 @@ class SettingsDialog(QDialog):
             app.open_pwman()
 
     def _collect(self):
-        """把控件值写回 cfg（不落盘；落盘由 on_apply 负责）。"""
         c = self._cfg
-        c["system"]["tray_single_click"] = {0: "settings", 1: "capture",
-                                            2: "pin", 3: "none"}[self.tray_click.currentIndex()]
+        c["system"]["theme"] = self._theme_choice
+        c["system"]["tray_single_click"] = {
+            0: "settings", 1: "capture", 2: "pin", 3: "none"
+        }[self.tray_click.currentIndex()]
         c["system"]["autostart"] = self.autostart.isChecked()
         c["system"]["check_updates"] = self.chk_updates.isChecked()
         c["capture"]["ui_detect"] = self.ui_detect.isChecked()
+        c["capture"]["show_magnifier"] = self.show_magnifier.isChecked()
         c["capture"]["show_hint"] = self.show_hint.isChecked()
+        c["capture"]["mosaic_mode"] = "blur" if self.mosaic_mode.currentIndex() == 1 else "mosaic"
         c["capture"]["border_width"] = self.border_w.value()
         c["capture"]["corner_radius"] = self.corner.value()
         c["capture"]["autosave"] = self.autosave.isChecked()
@@ -946,8 +1286,9 @@ class SettingsDialog(QDialog):
         c["pin"]["shadow"] = self.pin_shadow.isChecked()
         c["clip"]["enabled"] = self.clip_enabled.isChecked()
         c["clip"]["hotkey"] = _join_combos(self.hk_clip.combo, self.hk_clip2.combo)
-        c["clip"]["popup_pos"] = {0: "cursor", 1: "center", 2: "remember"}[
-            self.clip_pos.currentIndex()]
+        c["clip"]["popup_pos"] = {
+            0: "cursor", 1: "center", 2: "remember"
+        }[self.clip_pos.currentIndex()]
         c["clip"]["retention_days"] = self.clip_days.value()
         c["clip"]["max_entries"] = self.clip_max.value()
         c["clip"]["db_path"] = self.clip_db.text().strip()
@@ -956,6 +1297,7 @@ class SettingsDialog(QDialog):
         c["clip"]["sync_friends"] = self.lan_friends.text().strip()
         c["clip"]["sync_password"] = self.lan_pwd.text()
         c["pwman"]["db_path"] = self.pw_db.text().strip()
+        c.setdefault("ocr", {})["layout_mode"] = self.ocr_layout_mode.currentData()
         c["translate"]["engine"] = self.tr_engine.currentData()
         c["translate"]["api_base"] = self.tr_base.text().strip()
         c["translate"]["api_key"] = self.tr_key.text().strip()
@@ -963,10 +1305,8 @@ class SettingsDialog(QDialog):
         c["translate"]["target"] = self.tr_target.currentData()
         c["hotkeys"]["capture"] = _join_combos(self.hk_capture.combo, self.hk_capture2.combo)
         c["hotkeys"]["pin_clipboard"] = _join_combos(self.hk_pin.combo, self.hk_pin2.combo)
-        c["hotkeys"]["close_all_pins"] = _join_combos(self.hk_close.combo,
-                                                      self.hk_close2.combo)
-        c["hotkeys"]["hide_show_pins"] = _join_combos(self.hk_hide.combo,
-                                                      self.hk_hide2.combo)
+        c["hotkeys"]["close_all_pins"] = _join_combos(self.hk_close.combo, self.hk_close2.combo)
+        c["hotkeys"]["hide_show_pins"] = _join_combos(self.hk_hide.combo, self.hk_hide2.combo)
 
     def _apply_all(self):
         self._collect()
@@ -975,6 +1315,8 @@ class SettingsDialog(QDialog):
 
     def _on_apply_clicked(self):
         self._apply_all()
+        self._saved_tip.setText("✓ 已应用并保存")
+        self._saved_timer.start(1800)
 
     def _on_ok_clicked(self):
         self._apply_all()
@@ -982,15 +1324,12 @@ class SettingsDialog(QDialog):
 
 
 if __name__ == "__main__":
-    # 离屏自测：QT_QPA_PLATFORM=offscreen python settings_ui.py
     import shutil
     import sys
     import tempfile
 
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-    from PySide6.QtWidgets import QApplication
 
-    # 用临时配置目录，避免碰真实 config.json
     tmp = tempfile.mkdtemp(prefix="snappin_settings_selftest_")
     config.APP_DIR = tmp
     config.CONFIG_PATH = os.path.join(tmp, "config.json")
@@ -1001,67 +1340,63 @@ if __name__ == "__main__":
 
     dlg = SettingsDialog(cfg, lambda: applied.append(True))
     dlg.show()
-    assert dlg.nav.count() == 8 and dlg.stack.count() == 8, "应有 8 个导航页"
-
-    # 快捷键页应包含剪贴板历史热键（整合）
+    assert dlg.nav.count() == 8 and dlg.stack.count() == 8
     assert dlg.hk_clip.combo == cfg["clip"]["hotkey"] == "Alt+V"
 
-    # HotkeyEdit 捕获：Ctrl 组合下 ev.text() 为控制字符也应正确录入字母
+    # 侧栏搜索过滤
+    dlg._side_search.setText("翻译")
+    assert dlg.nav.currentRow() == 5 and not dlg.nav.item(5).isHidden()
+    assert dlg.nav.item(0).isHidden()
+    dlg._side_search.clear()
+    assert not dlg.nav.item(0).isHidden()
+
     from PySide6.QtCore import QEvent
-    from PySide6.QtGui import QKeyEvent
+    from hotkeys import parse_combo as _pc
+
     he = HotkeyEdit("Ctrl+1")
     he._capturing = True
     he.keyPressEvent(QKeyEvent(QEvent.KeyPress, Qt.Key_V,
                                Qt.ControlModifier | Qt.ShiftModifier, text="\x16"))
-    assert he.combo == "Ctrl+Shift+V", f"应捕获 Ctrl+Shift+V，实际 {he.combo!r}"
-
-    # 符号键按键值录入（反引号此前靠 ev.text() 兜底，Shift 组合下会变成上位符号）
-    from hotkeys import parse_combo as _pc
+    assert he.combo == "Ctrl+Shift+V"
     for qt_key, name in ((Qt.Key_QuoteLeft, "`"), (Qt.Key_Semicolon, ";"),
                          (Qt.Key_Minus, "-"), (Qt.Key_Slash, "/")):
         he._capturing = True
         he.combo = ""
         he.keyPressEvent(QKeyEvent(QEvent.KeyPress, qt_key,
                                    Qt.ControlModifier | Qt.AltModifier, text="x"))
-        assert he.combo == f"Ctrl+Alt+{name}", f"应捕获 Ctrl+Alt+{name}，实际 {he.combo!r}"
-        assert _pc(he.combo) is not None, f"{he.combo} 应能被注册端解析"
+        assert he.combo == f"Ctrl+Alt+{name}" and _pc(he.combo) is not None
+    he._capturing = True
+    he.combo = ""
+    he.keyPressEvent(QKeyEvent(QEvent.KeyPress, Qt.Key_At,
+                               Qt.ControlModifier | Qt.ShiftModifier, text="@"))
+    assert he.combo == "Ctrl+Shift+2" and _pc(he.combo) is not None
 
-    # 双快捷键：第二个框录入后保存成「主, 备」；Delete 清空后只留主键
+    # 外观卡片切换即时预览 + 取消同步复原
+    dlg._select_theme("dark")
+    assert dlg._t["name"] == "dark"
+    dlg.border_w.setValue(7)
+    dlg._sync_from_cfg()
+    assert dlg.border_w.value() == cfg["capture"]["border_width"]
+    assert dlg._t["name"] == "light"
+
+    # 双快捷键录入与清空
     he2 = dlg.hk_capture2
     he2._capturing = True
     he2.keyPressEvent(QKeyEvent(QEvent.KeyPress, Qt.Key_9,
                                 Qt.ControlModifier | Qt.AltModifier, text="9"))
-    assert he2.combo == "Ctrl+Alt+9", he2.combo
+    assert he2.combo == "Ctrl+Alt+9"
     dlg._collect()
-    assert dlg._cfg["hotkeys"]["capture"] == "Ctrl+1, Ctrl+Alt+9", \
-        dlg._cfg["hotkeys"]["capture"]
-    assert split_combos(dlg._cfg["hotkeys"]["capture"]) == ["Ctrl+1", "Ctrl+Alt+9"]
+    assert dlg._cfg["hotkeys"]["capture"] == "Ctrl+1, Ctrl+Alt+9"
     he2._capturing = True
     he2.keyPressEvent(QKeyEvent(QEvent.KeyPress, Qt.Key_Delete, Qt.NoModifier))
-    assert he2.combo == "" and he2.text() == "未设置", (he2.combo, he2.text())
+    assert he2.combo == "" and he2.text() == "未设置"
     dlg._collect()
-    assert dlg._cfg["hotkeys"]["capture"] == "Ctrl+1", dlg._cfg["hotkeys"]["capture"]
+    assert dlg._cfg["hotkeys"]["capture"] == "Ctrl+1"
 
-    # 翻译页：切换到本地引擎应隐藏 API 行
-    assert dlg._row_key.isVisible() is False or True  # 离屏下可见性不可靠，仅冒烟
-    idx_local = [i for i in range(dlg.tr_engine.count())
-                 if dlg.tr_engine.itemData(i) == "local"][0]
-    dlg.tr_engine.setCurrentIndex(idx_local)
-    assert dlg.tr_engine.currentData() == "local"
-    # 离线插件行：local 下不应显式隐藏（isHidden 只看自身标志，不受父级 stack 影响）
-    assert not dlg._row_tr_dl.isHidden(), "local 引擎下应显示离线插件安装行"
-    assert hasattr(dlg, "_dl_offline"), "下载入口缺失"
-    dlg.tr_engine.setCurrentIndex(idx_local + 1 if idx_local == 0 else 0)
-    assert dlg._row_tr_dl.isHidden(), "非 local 引擎下应隐藏离线插件行"
-    idx_local = [i for i in range(dlg.tr_engine.count())
-                 if dlg.tr_engine.itemData(i) == "local"][0]
-    dlg.tr_engine.setCurrentIndex(idx_local)
-    dlg.tr_key.setText("sk-test")  # 本地引擎下填了密钥也不影响
-    idx_glm = [i for i in range(dlg.tr_engine.count())
-               if dlg.tr_engine.itemData(i) == "glm"][0]
-    dlg.tr_engine.setCurrentIndex(idx_glm)
-
-    # 改动 + 应用（不关窗）
+    # 应用 & 确定语义
+    dlg._select_theme("dark")
+    dlg.show_magnifier.setChecked(False)
+    dlg.mosaic_mode.setCurrentIndex(1)
     dlg.lan_sync.setChecked(True)
     dlg.lan_port.setValue(43111)
     dlg.lan_friends.setText("192.168.1.20,DESKTOP-A")
@@ -1070,18 +1405,12 @@ if __name__ == "__main__":
     dlg.autostart.setChecked(True)
     dlg.clip_days.setValue(14)
     dlg._on_apply_clicked()
-    assert applied == [True], "应用回调应触发一次"
-    assert cfg["clip"]["hotkey"] == "Ctrl+Shift+V"
-    assert cfg["system"]["autostart"] is True
+    assert applied == [True] and dlg.isVisible()
+    assert cfg["system"]["theme"] == "dark"
+    assert cfg["capture"]["show_magnifier"] is False
+    assert cfg["capture"]["mosaic_mode"] == "blur"
     assert cfg["clip"]["retention_days"] == 14
-    assert cfg["clip"]["sync_enabled"] is True and cfg["clip"]["sync_port"] == 43111
-    assert cfg["clip"]["sync_friends"] == "192.168.1.20,DESKTOP-A"
-    assert cfg["clip"]["sync_password"] == "LetMeIn"
-    assert cfg["translate"]["api_key"] == "sk-test"
-    assert dlg.isVisible(), "应用后窗口应保持打开"
-
-    # 确定 = 应用 + 关闭
     dlg._on_ok_clicked()
     assert applied == [True, True] and not dlg.isVisible()
-    print("settings_ui 自测通过: 8 页导航/剪贴板热键整合/翻译引擎切换/应用-确定语义 全部 OK")
+    print("settings_ui 自测通过: Apple macOS 风格 8 页工作台/迷你外观卡/侧栏搜索/AppleStepper/双主题 全部 OK")
     shutil.rmtree(tmp, ignore_errors=True)

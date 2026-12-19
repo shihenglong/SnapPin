@@ -17,6 +17,7 @@ from PySide6.QtWidgets import QApplication
 SQL_SCHEMA = """
 CREATE TABLE IF NOT EXISTS clips(id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL, hash TEXT, pinned INTEGER DEFAULT 0, text TEXT, html TEXT, files TEXT, source_app TEXT, size INTEGER, thumb_png BLOB);
 CREATE TABLE IF NOT EXISTS clip_data(clip_id INTEGER, fmt TEXT, data BLOB, PRIMARY KEY(clip_id, fmt));
+CREATE INDEX IF NOT EXISTS idx_clips_ts ON clips(ts DESC);
 """
 
 # 图片类格式（按缩略图生成优先级排序）
@@ -231,6 +232,15 @@ class ClipStore:
         self._con.execute("DELETE FROM clip_data WHERE clip_id=?", (clip_id,))
         self._con.commit()
 
+    def close(self) -> None:
+        """关闭 SQLite 连接（换库/退出时释放文件锁）。"""
+        if getattr(self, "_con", None) is not None:
+            try:
+                self._con.close()
+            except Exception:
+                pass
+            self._con = None
+
     def clear(self, keep_pinned: bool = True) -> int:
         """清空历史（keep_pinned=True 时保留常用项），返回删除条数。"""
         where = " WHERE pinned=0" if keep_pinned else ""
@@ -298,6 +308,15 @@ class ClipMonitor(QObject):
         if not enabled:
             self._timer.stop()
 
+    def stop(self) -> None:
+        """停止监听并断开系统剪贴板信号（换库/退出时防悬挂槽触发）。"""
+        self._enabled = False
+        self._timer.stop()
+        try:
+            QApplication.clipboard().dataChanged.disconnect(self._on_changed)
+        except Exception:
+            pass
+
     def suppress_next(self, n: int = 1) -> None:
         """接下来 n 次 dataChanged 直接忽略（自己复制/回放时不记录）。
 
@@ -340,6 +359,7 @@ class ClipMonitor(QObject):
         if md is None:
             return
         formats = {}
+        img_candidates = {}
         for fmt in self._CLIP_FORMATS:
             try:
                 if not md.hasFormat(fmt):
@@ -348,20 +368,58 @@ class ClipMonitor(QObject):
             except Exception:
                 continue                     # 单个格式读失败不影响整条记录
             if ba is not None and ba.size() > 0:
-                formats[fmt] = bytes(ba)
+                if _is_img_fmt(fmt):
+                    img_candidates[fmt] = bytes(ba)
+                else:
+                    formats[fmt] = bytes(ba)
+        # 图片格式去重瘦身：剪贴板常同时挂着 bmp(33MB)+tiff(33MB)+png(4MB)+jpeg，
+        # 全部入库会让 SQLite 瞬间膨胀；保留一份无损 PNG（或动图 GIF）即可
+        if "image/gif" in img_candidates:
+            formats["image/gif"] = img_candidates["image/gif"]
+        elif "image/png" in img_candidates:
+            formats["image/png"] = img_candidates["image/png"]
+        elif img_candidates:
+            for fmt in ("image/bmp", "image/tiff", "image/jpeg", "image/webp"):
+                raw = img_candidates.get(fmt)
+                if not raw:
+                    continue
+                img = QImage()
+                if img.loadFromData(raw) and not img.isNull():
+                    buf = QBuffer()
+                    buf.open(QBuffer.WriteOnly)
+                    if img.save(buf, "PNG"):
+                        formats["image/png"] = bytes(buf.data())
+                        break
+            if not any(_is_img_fmt(k) for k in formats):
+                k0, v0 = next(iter(img_candidates.items()))
+                formats[k0] = v0
         # 平台对 application/x-qt-image 可能给不出字节（延迟渲染/离屏等）：
         # 有图像却收集不到数据时，直接从剪贴板取 QImage 转 PNG，否则截图会被整条丢弃
-        if md.hasImage() and not any(_is_img_fmt(k) for k in formats):
-            img = QApplication.clipboard().image()
-            if not img.isNull():
-                buf = QBuffer()
-                buf.open(QBuffer.WriteOnly)
-                if img.save(buf, "PNG"):
-                    formats["image/png"] = bytes(buf.data())
-        text = md.text() if md.hasText() else (
-            bytes(md.data("text/plain")).decode("utf-8", "replace") if md.hasFormat("text/plain") else "")
-        html = md.html() if md.hasHtml() else ""
-        files = _uri_list_to_files(bytes(md.data("text/uri-list")) if md.hasFormat("text/uri-list") else b"")
+        try:
+            if md.hasImage() and not any(_is_img_fmt(k) for k in formats):
+                img = QApplication.clipboard().image()
+                if not img.isNull():
+                    buf = QBuffer()
+                    buf.open(QBuffer.WriteOnly)
+                    if img.save(buf, "PNG"):
+                        formats["image/png"] = bytes(buf.data())
+        except Exception:
+            pass
+        try:
+            text = md.text() if md.hasText() else (
+                bytes(md.data("text/plain")).decode("utf-8", "replace")
+                if md.hasFormat("text/plain") else "")
+        except Exception:
+            text = ""
+        try:
+            html = md.html() if md.hasHtml() else ""
+        except Exception:
+            html = ""
+        try:
+            files = _uri_list_to_files(
+                bytes(md.data("text/uri-list")) if md.hasFormat("text/uri-list") else b"")
+        except Exception:
+            files = []
         if not formats and not text and not files:
             return  # 空数据跳过
         payload = {"formats": formats, "text": text, "html": html, "files": files,

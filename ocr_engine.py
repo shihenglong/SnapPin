@@ -1,4 +1,4 @@
-"""PixPin 式 OCR 管线：检测 → 裁块 → 超分 → 识别。
+﻿"""PixPin 式 OCR 管线：检测 → 裁块 → 超分 → 识别。
 
 为什么不用现成的 RapidOCR-json.exe 黑盒：PixPin 的做法是把 OCR 拆成
 **detect（找文本框）→ sr（超分）→ rec（识别）** 三段，检测与识别分离
@@ -213,12 +213,12 @@ class OcrPipeline:
 
     # -- 字典 ------------------------------------------------------
     def _chars(self):
-        """建立「类别号 → 字符」映射表。
+        """建立「类别号 → 字符」映射表（兼容 PP-OCRv4 与 PP-OCRv5 字典格式）。
 
-        模型输出类数 = 1(blank) + 字典字符数 + 1(空格)：字典首行是
-        'blank' 时字符从类 1 开始，否则类 0 当 blank、类 1 起是首字符；
-        多出来的末尾一类映射成空格（否则 'Hello World' 会粘成
-        'HelloWorld'）。"""
+        PaddleOCR 字典规则：
+        - 类别 0 恒为 CTC blank；
+        - 字典首行若是 'blank' 则跳过，其余字符依次映射为 1..N；
+        - 模型输出最后一类若多出 1 维，映射为空格（避免英文单词粘连）。"""
         if self._char_list is None:
             ks = self.bank.keys(self.keys_name)
             self._blank = 0
@@ -348,26 +348,61 @@ class OcrPipeline:
 
     # -- 整图 ------------------------------------------------------
     def run(self, img_bgr: np.ndarray) -> list:
-        """整图识别 → [{'box': [[x,y]×4], 'text': str, 'score': float}]。"""
+        """整图识别 → [{'box': [[x,y]×4], 'text': str, 'score': float, 'vertical': bool}]。
+
+        增强点：
+        1. 竖排文本（h / w >= 1.8 且高 >= 36）：自动顺带尝试逆时针转 90° 送 rec，
+           置信度更高时采用并标记 vertical=True；
+        2. 深色主题小字（亮度均值 < 85 且首次置信度 < 0.72）：自动反色二次识别取高分。"""
         items = []
         for ox, oy, sub in self._chunks(img_bgr):
             boxes = self._detect(sub)
             crops = []
+            meta = []
             for pts, sc in boxes:
                 crop = _crop_poly(sub, pts)
-                # 不做 180° 方向分类：PixPin 的 ncnn 主链路只有 det + rec 两个
-                # 模型（报告 2.5），没有 cls。而 cls 对长行会误判——930px 宽的
-                # 行走进来被压到 192px，模型判成倒置 → 整行旋转 180° → 识别出
-                # 'adsun ue tl vie ym' 这种倒置乱码，正是「某些行识别不到」的根因。
-                # 也不做小字放大：_rec_prepare 统一缩到高 48 就已经放大了，
-                # 先放大再缩回是双重插值（更慢且糊）。
+                ch, cw = crop.shape[:2]
+                is_tall = (ch >= 36 and ch / float(max(1, cw)) >= 1.8)
                 crops.append((crop, pts, sc))
-            for text, sc, pts in self._recognize(crops):
+                meta.append({"vertical": False, "tall": is_tall, "crop": crop, "pts": pts, "sc": sc})
+            rec_out = self._recognize(crops)
+
+            # 对疑似竖排或深色低置信度块做二次识别择优
+            retry_jobs = []  # (idx, kind, crop_alt, pts, sc)
+            for idx, ((text, sc, pts), m) in enumerate(zip(rec_out, meta)):
+                if m["tall"]:
+                    rot = np.ascontiguousarray(cv2.rotate(m["crop"], cv2.ROTATE_90_COUNTERCLOCKWISE))
+                    retry_jobs.append((idx, "vertical", rot, pts, m["sc"]))
+                if (not text.strip() or sc < 0.72) and float(m["crop"].mean()) < 88.0:
+                    inv = np.ascontiguousarray(255 - m["crop"])
+                    retry_jobs.append((idx, "invert", inv, pts, m["sc"]))
+            if retry_jobs:
+                retry_res = self._recognize([(j[2], j[3], j[4]) for j in retry_jobs])
+                best = list(rec_out)
+                for (idx, kind, _c, _p, _s), (r_text, r_sc, r_pts) in zip(retry_jobs, retry_res):
+                    cur_text, cur_sc, _cur_pts = best[idx]
+                    # 竖排文本若原横裁是单字符/乱码且旋转后字数更多或分数更高则采用
+                    better = False
+                    if r_text.strip():
+                        if kind == "vertical":
+                            better = (r_sc > cur_sc + 0.05) or (len(r_text) >= len(cur_text) + 2 and r_sc >= 0.55)
+                        else:
+                            better = (not cur_text.strip() and r_sc >= 0.45) or (r_sc > cur_sc + 0.06)
+                    if better:
+                        best[idx] = (r_text, r_sc, r_pts)
+                        if kind == "vertical":
+                            meta[idx]["vertical"] = True
+                rec_out = best
+
+            for (text, sc, pts), m in zip(rec_out, meta):
                 if not text.strip():
                     continue
-                items.append({"box": [[float(p[0] + ox), float(p[1] + oy)]
-                                      for p in pts],
-                              "text": text, "score": sc})
+                items.append({
+                    "box": [[float(p[0] + ox), float(p[1] + oy)] for p in pts],
+                    "text": text,
+                    "score": sc,
+                    "vertical": bool(m["vertical"]),
+                })
         return items
 
     def _chunks(self, img_bgr: np.ndarray):
@@ -389,6 +424,35 @@ class OcrPipeline:
             if start + size >= span:
                 return
             start += step
+
+
+def detect_qrcodes(img_bgr: np.ndarray) -> list[dict]:
+    """零依赖二维码检测（基于已内置的 OpenCV QRCodeDetector）。
+
+    返回 [{'text': str, 'points': [[x,y]×4]}]。"""
+    if not _HAVE_CV2 or img_bgr is None or img_bgr.size == 0:
+        return []
+    out = []
+    seen = set()
+    try:
+        det = cv2.QRCodeDetector()
+        ok, infos, pts, _ = det.detectAndDecodeMulti(img_bgr)
+        if ok and infos is not None:
+            for i, txt in enumerate(infos):
+                txt = (txt or "").strip()
+                if not txt or txt in seen:
+                    continue
+                seen.add(txt)
+                poly = pts[i].tolist() if (pts is not None and i < len(pts)) else []
+                out.append({"text": txt, "points": poly})
+        if not out:
+            txt, poly, _ = det.detectAndDecode(img_bgr)
+            txt = (txt or "").strip()
+            if txt and txt not in seen:
+                out.append({"text": txt, "points": poly[0].tolist() if poly is not None and len(poly) else []})
+    except Exception:
+        pass
+    return out
 
 
 # ---------------------------------------------------------------- 自测

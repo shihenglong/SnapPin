@@ -1,24 +1,23 @@
-﻿"""翻译 — 参考 evan-ocr 的双轨方案：免 Key 在线直连（多通道容灾）+ 离线引擎。
+﻿"""翻译 — 免 Key 在线直连（必应 → Google GTX → MyMemory 三通道容灾）+ 超轻离线词典兜底。
 
 在线直连（默认，开箱即用）：必应（Edge 内置翻译接口，免 Key）→ Google GTX
-  → MyMemory 三通道容灾，逐块并发、前一路径拿不到即降级，三路全败的块转离线引擎补齐；
-  模型自动检测（优先 Qwen/DeepSeek），不可用自动转离线引擎；
+  → MyMemory 三通道容灾，逐块并发、前一路径拿不到即降级，三路全败的块转超轻离线词典兜底；
+Ollama（本地大模型）：模型自动检测（优先 Qwen/DeepSeek），不可用自动转离线词典；
 GLM / MiniMax / 自定义 OpenAI 兼容：一次请求批量翻译全部文字块；
-离线插件：CTranslate2 神经引擎 + OPUS-MT int8 模型（vendor/plugins/translation，
-  设置→翻译 内下载安装），零网络请求，CPU 单批 <0.5s。
+离线兜底（offline_dict.py）：~2MB 内置压缩词典 + 高频界面/技术短语 + 词形还原，
+  零外部 exe 进程，启动 <20ms，取代旧 273MB CTranslate2 大包。
 
 信号契约不变：done(list[str], int) 按输入顺序回传全部译文，failed(str, int)。
 """
 import json
 import os
 import re
-import tempfile
 import urllib.parse
 
-from PySide6.QtCore import QObject, QProcess, QUrl, Signal
+from PySide6.QtCore import QObject, QTimer, QUrl, Signal
 from PySide6.QtNetwork import QNetworkAccessManager, QNetworkReply, QNetworkRequest
 
-import config
+import offline_dict
 
 # OpenAI 兼容 / Ollama 预设：base 不带 /chat/completions 后缀
 PRESETS = {
@@ -29,13 +28,6 @@ PRESETS = {
     "ollama": {"base": "http://localhost:11434", "model": ""},
     "local": {},
 }
-
-# 离线引擎：CTranslate2 onedir（engine/）+ 语言对模型（models/<from>-<to>/），
-# 由设置→翻译 下载安装；按需起进程（稳态 ~0.5s），与主程序崩溃隔离
-_TR_PLUGIN = os.path.join(config.app_root(), "vendor", "plugins", "translation")
-_LOCAL_EXE = os.path.join(_TR_PLUGIN, "engine", "translate-engine.exe")
-_LOCAL_LANG = {"zh": "zh", "zh-cn": "zh", "zh-tw": "zh", "en": "en",
-               "ja": "ja", "ko": "ko"}
 
 # ---- 技术代码 token 保护 ----------------------------------------------
 # 离线引擎对 CSS 属性对/标签/路径这类 ASCII 代码词会逐词错译
@@ -150,48 +142,19 @@ _OLLAMA_TIMEOUT_MS = 120_000
 
 
 def local_available() -> bool:
-    return os.path.isfile(_LOCAL_EXE)
-
-
-# ------------------------------------------------ 离线插件安装（设置→翻译 内下载）
-# GitHub Release 资产名；zip 内部前缀 engine/ 与 models/ 对应插件目录布局
-ASSET_ENGINE = "SnapPin-offline-engine-win64.zip"
-ASSET_MODEL = "SnapPin-offline-model-en-zh.zip"
-
-
-def install_offline(engine_zip: str, model_zip: str) -> tuple[bool, str]:
-    """把下载好的两个插件 zip 解包进插件目录（先校验再落位）。返回 (ok, 提示)。"""
-    import zipfile
-    packs = []
-    for path, need in ((engine_zip, "engine/translate-engine.exe"),
-                       (model_zip, "models/en-zh/model.bin")):
-        try:
-            z = zipfile.ZipFile(path)
-        except Exception as e:                # noqa: BLE001 — 用户文件，损坏要兜住
-            return False, f"插件包无法打开：{e}"
-        if z.testzip() is not None:
-            return False, "插件包 CRC 校验失败"
-        names = z.namelist()
-        if not any(n.startswith(need.split("/")[0] + "/") for n in names) or \
-                not any(n.replace("\\", "/").startswith(need) or
-                        n.replace("\\", "/").endswith(need.split("/")[-1])
-                        for n in names):
-            return False, f"插件包内容不符：缺少 {need}"
-        packs.append(z)
-    try:
-        os.makedirs(_TR_PLUGIN, exist_ok=True)
-        for z in packs:
-            z.extractall(_TR_PLUGIN)          # zipfile 自动剥掉绝对路径与 .. 成分
-    except OSError as e:
-        return False, f"解压失败：{e}"
-    ok = local_available()
-    return ok, ("离线翻译插件安装完成" if ok else "安装完成但未检测到引擎，请重启应用")
+    return offline_dict.available()
 
 
 def installed_pairs() -> list:
-    """已安装的语言对（models/ 下的目录名），如 ['en-zh']。"""
-    root = os.path.join(_TR_PLUGIN, "models")
-    return sorted(d for d in (os.listdir(root) if os.path.isdir(root) else []))
+    """轻量离线词典支持的语言对。"""
+    return ["en-zh", "zh-en"] if offline_dict.has_full_dict() else ["en-zh(内置)"]
+
+
+def offline_summary() -> str:
+    cnt, mb = offline_dict.stats()
+    if offline_dict.has_full_dict():
+        return f"超轻离线词典就绪（{cnt:,} 词条 · {mb:.1f} MB · 零外部进程）"
+    return f"内置短语词典就绪（{cnt} 条高频短语）"
 
 
 class TranslateClient(QObject):
@@ -220,9 +183,7 @@ class TranslateClient(QObject):
             base = tc.get("api_base") or _OLLAMA_HOST
             return True, f"Ollama 本地大模型 · {base}（模型自动检测）"
         if engine == "local":
-            return local_available(), ("离线插件就绪（CTranslate2 神经翻译，零网络请求）"
-                                       if local_available()
-                                       else "未安装离线插件——在下方「下载离线翻译插件」获取")
+            return True, offline_summary()
         if not tc.get("api_key"):
             return True, "未配置 API 密钥，自动改用免 Key 在线直连"
         return True, f"{engine.upper()} · {self._model_of(engine)}"
@@ -267,21 +228,120 @@ class TranslateClient(QObject):
             else:
                 self.failed.emit("无可用翻译引擎：请在 设置→翻译 配置", tag)
 
-    # ------------------------------------------------ 在线直连（免 Key 多通道）
+    # ------------------------------------------------ 在线直连（免 Key 多通道 · 必应批量防限流）
     def _online_translate(self, texts: list, target: str, tag: int):
-        """逐块并发：必应 → Google GTX → MyMemory 三通道容灾；全败块转离线插件补齐。"""
-        st = {"texts": list(texts), "results": ["" for _ in texts],
-              "pending": len(texts), "target": target,
-              "channels": [None for _ in texts]}     # 每块最终命中的通道号
+        """必应整批 JSON 数组（每批 ≤12 块 / 3000 字，防高并发 429 限流）→
+        仅对缺失或疑似未译块按限流并发（≤4）走 Google GTX → MyMemory → 离线词典补齐。"""
+        st = {
+            "texts": list(texts),
+            "results": ["" for _ in texts],
+            "target": target,
+            "channels": [None for _ in texts],
+            "batches": self._make_bing_batches(texts),
+            "batch_pending": 0,
+            "fallback_queue": [],      # 待走 GTX/MyMemory 的 (idx, stage)
+            "fallback_active": 0,
+        }
         self._online_state[tag] = st
-        for i in range(len(texts)):
-            self._online_req(st, tag, i, 0)
+        st["batch_pending"] = len(st["batches"])
+        if not st["batches"]:
+            self._online_done(st, tag)
+            return
+        for indices in st["batches"]:
+            self._bing_batch_req(st, tag, indices)
+
+    @staticmethod
+    def _make_bing_batches(texts: list, max_items: int = 12, max_chars: int = 3000) -> list:
+        batches, cur, chars = [], [], 0
+        for i, t in enumerate(texts):
+            if not (t or "").strip():
+                continue
+            tl = len(t)
+            if cur and (len(cur) >= max_items or chars + tl > max_chars):
+                batches.append(cur)
+                cur, chars = [], 0
+            cur.append(i)
+            chars += tl
+        if cur:
+            batches.append(cur)
+        return batches
+
+    @staticmethod
+    def _looks_untranslated(src: str, out: str, target: str) -> bool:
+        """检测必应是否把英文/中文原文原样吐回（未真正翻译）。"""
+        s = (src or "").strip()
+        o = (out or "").strip()
+        if not o:
+            return True
+        if s.lower() != o.lower():
+            return False
+        tgt = (target or "zh-CN").lower()
+        letters = [ch for ch in s if ch.isalpha()]
+        if len(letters) < 3:
+            return False
+        cjk = sum(1 for ch in letters if "\u2e80" <= ch <= "\u9fff")
+        latin = sum(1 for ch in letters if ch.isascii() and ch.isalpha())
+        if tgt.startswith("zh") and latin >= 3 and cjk == 0:
+            # 常见专有英文缩写/纯大写标识符允许原样，普通英文词句应重试 GTX
+            if not s.isupper():
+                return True
+        if tgt.startswith("en") and cjk >= 2:
+            return True
+        return False
+
+    def _bing_batch_req(self, st: dict, tag: int, indices: list):
+        bing_to = {"zh-CN": "zh-Hans", "zh-TW": "zh-Hant"}.get(
+            st["target"], st["target"])
+        url = QUrl(f"{_BING_URL}&to={urllib.parse.quote(bing_to)}")
+        payload = [st["texts"][idx] for idx in indices]
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        req = QNetworkRequest(url)
+        req.setAttribute(QNetworkRequest.RedirectPolicyAttribute,
+                         QNetworkRequest.NoLessSafeRedirectPolicy)
+        req.setTransferTimeout(_ONLINE_TIMEOUT_MS)
+        req.setHeader(QNetworkRequest.ContentTypeHeader, "application/json")
+        reply = self._nam.post(req, body)
+        self._pending += 1
+
+        def _fin(r=reply, idxs=indices):
+            self._pending -= 1
+            err = r.error()
+            data = bytes(r.readAll()) if err == QNetworkReply.NoError else b""
+            r.deleteLater()
+            parsed = self._bing_parse_batch(data, len(idxs)) if err == QNetworkReply.NoError else None
+            if parsed is not None:
+                for pos, idx in enumerate(idxs):
+                    out = parsed[pos]
+                    if out and not self._looks_untranslated(st["texts"][idx], out, st["target"]):
+                        st["results"][idx] = out
+                        st["channels"][idx] = 0
+                    else:
+                        # 必应漏翻或原样吐回 → 入队列交由 Google GTX 补翻
+                        st["fallback_queue"].append((idx, 1))
+            else:
+                for idx in idxs:
+                    st["fallback_queue"].append((idx, 1))
+            st["batch_pending"] -= 1
+            if st["batch_pending"] <= 0:
+                self._drain_fallback_queue(st, tag)
+
+        reply.finished.connect(_fin)
+
+    def _drain_fallback_queue(self, st: dict, tag: int):
+        """受控并发（最多 4 路）执行 GTX → MyMemory 降级，避免瞬发雪崩触发限流。"""
+        while st["fallback_active"] < 4 and st["fallback_queue"]:
+            idx, stage = st["fallback_queue"].pop(0)
+            self._online_req(st, tag, idx, stage)
+        if st["fallback_active"] <= 0 and not st["fallback_queue"] and st["batch_pending"] <= 0:
+            self._online_done(st, tag)
 
     def _online_req(self, st: dict, tag: int, i: int, stage: int):
         text = st["texts"][i]
         body = None
-        if stage == 0:      # 通道一：必应（Edge 内置接口，免 Key，from 留空 = 自动识别）
-            url = QUrl(f"{_BING_URL}&to={urllib.parse.quote(st['target'])}")
+        if stage == 0:      # 通道一：必应单条兼容
+            bing_to = {"zh-CN": "zh-Hans", "zh-TW": "zh-Hant"}.get(
+                st["target"], st["target"])
+            url = QUrl(f"{_BING_URL}&to={urllib.parse.quote(bing_to)}")
             body = json.dumps([text], ensure_ascii=False).encode("utf-8")
         elif stage == 1:    # 通道二：Google GTX 直连
             qs = urllib.parse.urlencode({"client": "gtx", "sl": "auto",
@@ -298,40 +358,42 @@ class TranslateClient(QObject):
         req.setHeader(QNetworkRequest.ContentTypeHeader, "application/json")
         reply = self._nam.post(req, body) if body is not None else self._nam.get(req)
         self._pending += 1
+        st["fallback_active"] += 1
 
         def _fin(r=reply, s=stage):
             self._pending -= 1
+            st["fallback_active"] -= 1
             err = r.error()
             data = bytes(r.readAll()) if err == QNetworkReply.NoError else b""
             r.deleteLater()
             if err == QNetworkReply.NoError:
                 out = self._ONLINE_PARSERS[s](data)
-                if out:
+                if out and not (s < len(self._ONLINE_PARSERS) - 1
+                                and self._looks_untranslated(text, out, st["target"])):
                     st["results"][i] = out
                     st["channels"][i] = s
             if not st["results"][i] and s + 1 < len(self._ONLINE_PARSERS):
-                self._online_req(st, tag, i, s + 1)  # 本通道拿不到 → 下一通道
-                return
-            st["pending"] -= 1
-            if st["pending"] <= 0:
-                self._online_done(st, tag)
+                st["fallback_queue"].append((i, s + 1))
+            self._drain_fallback_queue(st, tag)
 
         reply.finished.connect(_fin)
 
     def _online_done(self, st: dict, tag: int):
         self._online_state.pop(tag, None)
-        missing = [i for i, r in enumerate(st["results"]) if not r.strip()]
+        missing = [i for i, r in enumerate(st["results"])
+                   if st["texts"][i].strip() and not r.strip()]
         if missing and local_available():
-            # 三通道都拿不到的块 → 离线插件补齐后按序合并
+            # 三通道都拿不到的块 → 离线词典补齐后按序合并
             self._local_translate([st["texts"][i] for i in missing], st["target"], tag,
                                   merge=(st["results"], missing))
+        elif missing and len(missing) == sum(1 for t in st["texts"] if t.strip()):
+            self.failed.emit("在线翻译全部通道不可用，请检查网络连接", tag)
         else:
             self.last_engine = self._engine_label(st["channels"])
             self.done.emit(st["results"], tag)
 
     @staticmethod
     def _engine_label(channels: list) -> str:
-        """本次用到的通道集合 → 提示文案（单通道只写通道名，否则列出容灾通道）。"""
         names = ["必应", "Google", "MyMemory"]
         used = [names[c] for c in sorted({c for c in channels if c is not None})]
         if not used:
@@ -339,12 +401,27 @@ class TranslateClient(QObject):
         return used[0] if len(used) == 1 else f"在线直连（{' + '.join(used)}）"
 
     @staticmethod
-    def _bing_parse(data: bytes) -> str:
-        """必应响应 [{"translations": [{"text": "译", "to": "zh-Hans", ...}]}] → 译文。"""
+    def _bing_parse_batch(data: bytes, n: int) -> list | None:
+        """必应批量响应 [{"translations":[{"text":...}]}, ...] → 等长 list。"""
         try:
-            return (json.loads(data.decode("utf-8"))[0]["translations"] or [{}])[0].get("text", "").strip()
+            arr = json.loads(data.decode("utf-8"))
+            if not isinstance(arr, list) or len(arr) == 0:
+                return None
+            out = []
+            for item in arr[:n]:
+                tr = (item.get("translations") or [{}])[0].get("text", "").strip()
+                out.append(tr)
+            while len(out) < n:
+                out.append("")
+            return out
         except Exception:
-            return ""
+            return None
+
+    @staticmethod
+    def _bing_parse(data: bytes) -> str:
+        """必应单条响应解析（兼容单测）。"""
+        res = TranslateClient._bing_parse_batch(data, 1)
+        return res[0] if res else ""
 
     @staticmethod
     def _gtx_parse(data: bytes) -> str:
@@ -508,7 +585,7 @@ class TranslateClient(QObject):
         req.setTransferTimeout(_TIMEOUT_MS)
         req.setRawHeader(b"Content-Type", b"application/json")
         if key:
-            req.setRawHeader(b"Authorization", "Bearer " + key.encode("utf-8"))
+            req.setRawHeader(b"Authorization", b"Bearer " + key.encode("utf-8"))
         reply = self._nam.post(req, body.encode("utf-8"))
         self._pending += 1
 
@@ -561,107 +638,58 @@ class TranslateClient(QObject):
             out = out[:n]
         return out
 
-    # ------------------------------------------------ 离线插件（Bergamot，QProcess 文件 IPC）
+    # ------------------------------------------------ 超轻离线词典兜底（纯内存，毫秒级，0 外部进程）
     def _local_translate(self, texts: list, target: str, tag: int, merge=None):
         """merge=(base_results, indices)：只把结果写回指定下标后整体发出。
 
-        行级分流：中文为主的行不送 en→zh 模型（整句 unk 乱码），原样保留，
-        英文代码词已由占位保护原样呈现——正合「中文页面里翻掉英文残留」
-        的预期；拉丁字母主导的行才真正送翻。"""
-        to = _LOCAL_LANG.get((target or "zh-CN").lower(), "zh")
+        保留代码 token 保护与 /* 英文注释 */ 保护，纯内存查表后经单次事件循环
+        异步 emit（保持与网络路径完全一致的信号时序）。"""
         prot = _protect_codes(texts)
-        cmt = _extract_comments(prot)                  # [(行下标, tok 下标, 注释)]
-        cmt_pending = [(li, j, inner) for li, j, inner in cmt
-                       if _needs_mt_cmt(inner)]
-        cmt_send = [inner for _li, _j, inner in cmt_pending]
-        send = [i for i, (t, toks) in enumerate(prot) if _needs_mt(t, len(toks))]
-        if not send and not cmt_send:
-            self.last_engine = "离线（无可翻译文本，代码原样保留）"
-            self.done.emit(list(texts), tag)
-            return
-        fd_in, path_in = tempfile.mkstemp(suffix=".txt", prefix="snappin_tr_")
-        fd_out, path_out = tempfile.mkstemp(suffix=".txt", prefix="snappin_tr_")
-        os.close(fd_in)
-        os.close(fd_out)
-        try:
-            with open(path_in, "w", encoding="utf-8") as f:
-                f.write("\n".join(
-                    ([prot[i][0].replace("\n", " ") for i in send]
-                     + cmt_send)))
-        except OSError:
-            self.failed.emit("离线插件输入文件写入失败", tag)
-            return
-        self._pending += 1
-        proc = QProcess(self)
-        proc.setProgram(_LOCAL_EXE)
-        proc.setArguments(["--from", "auto", "--to", to,
-                           "--input", path_in, "--output", path_out])
-
-        def _fin(code, status, p=proc, pi=path_in, po=path_out, n=len(texts), t=tag, m=merge):
-            self._pending -= 1
-            p.deleteLater()
-            out = None
-            try:
-                if os.path.isfile(po) and os.path.getsize(po) > 0:
-                    with open(po, "r", encoding="utf-8", errors="replace") as f:
-                        out = f.read()
-                elif code == 0:                       # 降级：解析 stdout 纯文本
-                    out = bytes(p.readAllStandardOutput()).decode("utf-8", "replace")
-            except OSError:
-                out = None
-            for path in (pi, po):
-                try:
-                    os.remove(path)
-                except OSError:
-                    pass
-            if out is None:
-                self.failed.emit("离线翻译插件执行失败", t)
-                return
-            lines = out.splitlines()
-            lines = [ln.strip() for ln in lines]
-            n_main = len(send)
-            sent_set = set(send)
-            full = list(texts)
-            for k, i in enumerate(send):
-                if k < n_main and lines[k]:
-                    full[i] = _restore_codes(lines[k], prot[i][1])
-            # 注释译文回填 token 表（缺行/失败保持英文原文，注释原样保留）
-            cmt_out = lines[n_main:n_main + len(cmt_pending)]
-            for (li, j, _inner), zh in zip(cmt_pending, cmt_out):
+        cmt = _extract_comments(prot)
+        cmt_pending = [(li, j, inner) for li, j, inner in cmt if _needs_mt_cmt(inner)]
+        to_en = (target or "zh-CN").lower().startswith("en")
+        full = list(texts)
+        for i, (pt, toks) in enumerate(prot):
+            if to_en:
+                # 中→英：含中文的行送词典
+                has_cjk = any("\u4e00" <= ch <= "\u9fff" for ch in pt)
+                if has_cjk:
+                    tr_line = offline_dict.translate_lines([pt], target)[0]
+                    full[i] = _restore_codes(tr_line, toks)
+                else:
+                    full[i] = _restore_codes(pt, toks)
+            else:
+                # 英→中：拉丁主导且非纯代码块送词典（单词/短语同样支持，放宽停用词限制）
+                letters = [ch for ch in pt if ch.isalpha()]
+                cjk = sum(1 for ch in letters
+                          if "\u2e80" <= ch <= "\u9fff" or "\u3400" <= ch <= "\u4dbf")
+                if letters and cjk * 2 < len(letters) and not (len(toks) >= 2 and cjk == 0):
+                    tr_line = offline_dict.translate_lines([pt], target)[0]
+                    full[i] = _restore_codes(tr_line, toks)
+                else:
+                    full[i] = _restore_codes(pt, toks)
+        if cmt_pending:
+            cmt_zh = offline_dict.translate_lines([x[2] for x in cmt_pending], target)
+            for (li, j, _inner), zh in zip(cmt_pending, cmt_zh):
                 if zh.strip():
                     prot[li][1][j] = zh
-            # 统一占位还原（含 /* zz..zz */ → /* 中文译文 */）。
-            # 未送翻行必须以「受保护文本」为底：它的占位（含注释占位）只有
-            # 在还原时才会变成中文译文/原 token。
             for i, (pt, toks) in enumerate(prot):
-                if i not in sent_set:
+                if any(li == i for li, _j, _in in cmt_pending):
                     full[i] = _restore_codes(pt, toks)
-            lines = full
-            if m is not None:                         # 在线直连的缺口补齐模式
-                base, indices = m
+
+        def _emit():
+            if merge is not None:
+                base, indices = merge
                 for j, idx in enumerate(indices):
-                    if lines[j]:
-                        base[idx] = lines[j]
-                self.last_engine = "在线直连+词典兜底"
-                self.done.emit(base, t)
+                    if j < len(full) and full[j]:
+                        base[idx] = full[j]
+                self.last_engine = "在线直连 + 离线词典兜底"
+                self.done.emit(base, tag)
             else:
-                self.last_engine = "离线（Bergamot）"
-                self.done.emit(lines, t)
+                self.last_engine = "离线词典（轻量兜底）"
+                self.done.emit(full, tag)
 
-        proc.finished.connect(_fin)
-        proc.errorOccurred.connect(
-            lambda _e, p=proc, pi=path_in, po=path_out, t=tag: self._proc_err(p, pi, po, t))
-        proc.start()
-
-    def _proc_err(self, proc, path_in, path_out, tag):
-        self._pending -= 1
-        proc.deleteLater()
-        for path in (path_in, path_out):
-            try:
-                os.remove(path)
-            except OSError:
-                pass
-        self.failed.emit("离线翻译插件无法启动", tag)
+        QTimer.singleShot(0, _emit)
 
 
 if __name__ == "__main__":

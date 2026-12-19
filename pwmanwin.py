@@ -1,4 +1,4 @@
-"""密码管理窗口 — 名称/账号/密码 三字段的增删改查（PixPin 风格浅色界面）。
+﻿"""密码管理窗口 — 名称/账号/密码 三字段的增删改查（PixPin 风格浅色界面）。
 
 复制密码时先调用 suppress_clip（若提供，表示下一条剪贴板变化不记入
 剪贴板历史），并在 30 秒后自动清空剪贴板（仅当内容仍是这条密码时）。
@@ -14,27 +14,49 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QDialog,
                                QWidget)
 
 from pwman import PasswordStore
+import theme
 
-ACCENT = "#2E7CF6"
 _MASK = "••••••••"  # 密码列固定显示的掩码
 
-QSS = """
-#PwmanWin{background:#F5F6F7;}
-#Card{background:white;border-radius:10px;}
-QLabel[title]{font-size:16px;font-weight:700;color:#1D2129;}
-QLineEdit{border:1px solid #E5E6EB;border-radius:6px;padding:5px 10px;background:white;color:#1D2129;}
-QLineEdit:focus{border-color:%ACC%;}
-QPushButton{border:1px solid #E5E6EB;border-radius:6px;background:white;padding:5px 16px;color:#1D2129;}
-QPushButton:hover{border-color:%ACC%;color:%ACC%;}
-QPushButton[primary]{background:%ACC%;color:white;border:none;border-radius:6px;padding:6px 18px;}
-QPushButton[primary]:hover{background:#1E66E0;color:white;}
-QToolButton{border:1px solid #E5E6EB;border-radius:5px;background:white;padding:3px 10px;color:#4E5969;}
-QToolButton:hover{border-color:%ACC%;color:%ACC%;}
-QTableWidget{border:none;background:white;color:#1D2129;font-size:13px;}
-QTableWidget::item{padding:2px 6px;}
-QTableWidget::item:selected{background:#EAF2FF;color:#1D2129;}
-QHeaderView::section{background:#FAFBFC;color:#4E5969;border:none;border-bottom:1px solid #E5E6EB;padding:6px 8px;font-weight:600;}
-""".replace("%ACC%", ACCENT)
+
+def _clear_clip_if_match(text: str, suppress=None):
+    """模块级自动清空密码回调：不依赖窗口实例存活，避免换库销毁旧窗后触发报错。"""
+    try:
+        cb = QApplication.clipboard()
+        if cb and cb.text() == text:
+            if suppress is not None:
+                try:
+                    suppress(1)
+                except Exception:
+                    pass
+            cb.setText("")
+    except Exception:
+        pass
+
+def _build_qss(t: dict) -> str:
+    return (
+        f"#PwmanWin,QDialog{{background:{t['bg']};color:{t['text']};font-family:{theme.FONT_UI};}}"
+        f"#Card{{background:{t['card']};border:1px solid {t['border']};border-radius:12px;}}"
+        f"QLabel[title]{{font-size:16px;font-weight:700;color:{t['text']};background:transparent;}}"
+        f"QLineEdit{{border:1px solid {t['border_strong']};border-radius:7px;padding:5px 10px;"
+        f"background:{t['card']};color:{t['text']};font-size:12.5px;}}"
+        f"QLineEdit:focus{{border-color:{t['accent']};}}"
+        f"QPushButton{{border:1px solid {t['border_strong']};border-radius:7px;"
+        f"background:{t['card']};padding:5px 15px;color:{t['text']};font-size:12.5px;}}"
+        f"QPushButton:hover{{border-color:{t['accent']};color:{t['accent']};background:{t['hover']};}}"
+        f"QPushButton[primary=\"true\"]{{background:{t['accent']};color:{t['accent_fg']};"
+        f"border:none;border-radius:7px;padding:6px 18px;font-weight:600;}}"
+        f"QPushButton[primary=\"true\"]:hover{{background:{t['accent_hover']};color:{t['accent_fg']};}}"
+        f"QToolButton{{border:1px solid {t['border']};border-radius:6px;"
+        f"background:{t['raised']};padding:3px 9px;color:{t['text2']};font-size:12px;}}"
+        f"QToolButton:hover{{border-color:{t['accent']};color:{t['accent']};background:{t['active_bg']};}}"
+        f"QTableWidget{{border:none;background:{t['card']};color:{t['text']};font-size:13px;"
+        f"alternate-background-color:{t['raised']};}}"
+        f"QTableWidget::item{{padding:2px 6px;border-bottom:1px solid {t['divider']};}}"
+        f"QTableWidget::item:selected{{background:{t['active_bg']};color:{t['text']};}}"
+        f"QHeaderView::section{{background:{t['raised']};color:{t['text2']};border:none;"
+        f"border-bottom:1px solid {t['border']};padding:7px 8px;font-weight:600;font-size:12px;}}"
+    )
 
 
 class _CredDialog(QDialog):
@@ -72,7 +94,7 @@ class _CredDialog(QDialog):
         btn_cancel = QPushButton("取消")
         btn_cancel.clicked.connect(self.reject)
         btn_save = QPushButton("保存")
-        btn_save.setProperty("primary", True)
+        btn_save.setProperty("primary", "true")
         btn_save.clicked.connect(self._on_save)
 
         v.addWidget(self.ed_title)
@@ -126,7 +148,8 @@ class PwmanWindow(QDialog):
         self.setObjectName("PwmanWin")
         self.setWindowFlags(Qt.Dialog | Qt.WindowCloseButtonHint)
         self.setFixedSize(860, 480)
-        self.setStyleSheet(QSS)
+        self._t = theme.tokens(self._cfg)
+        self.setStyleSheet(_build_qss(self._t))
 
         root = QVBoxLayout(self)
         root.setContentsMargins(14, 14, 14, 14)
@@ -148,7 +171,7 @@ class PwmanWindow(QDialog):
         self.search.setFixedWidth(240)
         self.search.textChanged.connect(lambda _t: self.refresh())  # 即时过滤
         btn_add = QPushButton("新增")
-        btn_add.setProperty("primary", True)
+        btn_add.setProperty("primary", "true")
         btn_add.setCursor(Qt.PointingHandCursor)
         btn_add.clicked.connect(lambda: self._add_or_edit(None))
         top.addWidget(title)
@@ -178,6 +201,10 @@ class PwmanWindow(QDialog):
         v.addWidget(self.table, 1)
 
         self.refresh()
+
+    def apply_theme(self, t: dict):
+        self._t = t
+        self.setStyleSheet(_build_qss(t))
 
     # ------------------------------------------------ 显示 / 关闭
     def show_up(self):
@@ -264,14 +291,13 @@ class PwmanWindow(QDialog):
             except Exception:
                 pass  # 抑制失败不影响复制本身
         QApplication.clipboard().setText(pwd)
-        # 30 秒后仅当剪贴板仍是这条密码时自动清空
-        QTimer.singleShot(30_000, lambda: self._auto_clear_clip(pwd))
+        # 30 秒后仅当剪贴板仍是这条密码时自动清空（不绑定 self，关窗换库安全）
+        sup = self._suppress_clip
+        QTimer.singleShot(30_000, lambda p=pwd, s=sup: _clear_clip_if_match(p, s))
 
     def _auto_clear_clip(self, text: str):
         """剪贴板内容仍等于 text 时清空。"""
-        cb = QApplication.clipboard()
-        if cb.text() == text:
-            cb.setText("")
+        _clear_clip_if_match(text, self._suppress_clip)
 
     # ------------------------------------------------ 增 / 改 / 删
     def _add_or_edit(self, rec: dict | None):

@@ -1,4 +1,4 @@
-"""PixPin 文字图层复刻：`OcrTextItemLayer` + `OcrGraphicsTextItem`。
+﻿"""PixPin 文字图层复刻：`OcrTextItemLayer` + `OcrGraphicsTextItem`。
 
 逆向依据：`local://pixpin_ocr.md` 第 6 节（地址级证据）。
 
@@ -29,23 +29,32 @@ from PySide6.QtWidgets import QGraphicsItem
 
 # PixPin 实测：+0x88 = QColor(0x33,0x99,0xff,0x7f)
 HILITE = QColor(0x33, 0x99, 0xff, 0x7f)
+SEARCH_HILITE = QColor(250, 204, 21, 130)        # Ctrl+F 全部匹配高亮（柔琥珀黄）
+SEARCH_ACTIVE = QColor(249, 115, 22, 185)        # Ctrl+F 当前聚焦高亮（亮橙）
 
 
 class OcrGraphicsTextItem(QGraphicsItem):
-    """一个识别块：四角坐标 + 文本 + 置信度 + 字符区间选中态。"""
+    """一个识别块：四角坐标 + 文本 + 置信度 + 字符区间选中态（支持横排/竖排 + 搜词高亮）。"""
 
-    def __init__(self, quad, text, score=0.0, parent=None):
+    def __init__(self, quad, text, score=0.0, parent=None, vertical: bool = False):
         super().__init__(parent)
         # quad: [左上, 右上, 右下, 左下]（图像原始像素，顺序由 OCR 侧保证）
         self.quad = [QPointF(p[0], p[1]) for p in quad]
         self.text = text or ""
         self.score = float(score)
+        self.vertical = bool(vertical)
         # PixPin +0x80：首边长度（构造时算一次，选字/命中都用它做尺度）
-        self.first_edge = QLineF(self.quad[0], self.quad[1]).length()
+        self.first_edge = QLineF(self.quad[0], self.quad[3] if self.vertical else self.quad[1]).length()
         self.sel_start = -1          # 字符区间（闭区间）；-1 = 未选中
         self.sel_end = -1
+        self._search_spans = []      # [(start, end, is_active)]
         self.setFlag(QGraphicsItem.ItemSendsGeometryChanges, True)   # 同 PixPin 0x2000
         self.setAcceptedMouseButtons(Qt.NoButton)   # 命中由图层统一算
+
+    def set_search_spans(self, spans):
+        if spans != self._search_spans:
+            self._search_spans = list(spans)
+            self.update()
 
     # -------------------------------------------------- 几何
     def boundingRect(self) -> QRectF:
@@ -56,10 +65,15 @@ class OcrGraphicsTextItem(QGraphicsItem):
                       max(xs) - min(xs) + 4, max(ys) - min(ys) + 4)
 
     def _edge_point(self, t: float):
-        """沿文本方向取 t∈[0,1] 处的（上边点, 下边点）。
-
-        上边 = p0→p1，下边 = p3→p2；两点连线即该处的"字符列"。"""
+        """沿文本主方向取 t∈[0,1] 处的（起点边, 对边）。
+        横排：p0→p1 / p3→p2；竖排：p0→p3 / p1→p2。"""
         t = 0.0 if t < 0 else (1.0 if t > 1 else t)
+        if self.vertical:
+            left = QPointF(self.quad[0].x() + (self.quad[3].x() - self.quad[0].x()) * t,
+                           self.quad[0].y() + (self.quad[3].y() - self.quad[0].y()) * t)
+            right = QPointF(self.quad[1].x() + (self.quad[2].x() - self.quad[1].x()) * t,
+                            self.quad[1].y() + (self.quad[2].y() - self.quad[1].y()) * t)
+            return left, right
         top = QPointF(self.quad[0].x() + (self.quad[1].x() - self.quad[0].x()) * t,
                       self.quad[0].y() + (self.quad[1].y() - self.quad[0].y()) * t)
         bot = QPointF(self.quad[3].x() + (self.quad[2].x() - self.quad[3].x()) * t,
@@ -67,7 +81,7 @@ class OcrGraphicsTextItem(QGraphicsItem):
         return top, bot
 
     def char_quad(self, i: int):
-        """第 i 个字符的四边形（四边形插值，斜排文本也正确）。"""
+        """第 i 个字符的四边形（四边形插值，斜排/竖排文本也正确）。"""
         n = max(1, len(self.text))
         i = max(0, min(n - 1, i))
         t0, t1 = i / n, (i + 1) / n
@@ -76,13 +90,17 @@ class OcrGraphicsTextItem(QGraphicsItem):
         return [a0, a1, b1, b0]
 
     def t_of(self, pos: QPointF) -> float:
-        """把图像坐标点投影到文本方向上 → t∈[0,1]（超出则夹住）。"""
-        vx = self.quad[1].x() - self.quad[0].x()
-        vy = self.quad[1].y() - self.quad[0].y()
-        # 用"下边-上边"作为行高方向：把点先归到上边基线再投影，
-        # 这样点在文本框内任意高度都能得到稳定的 t
-        hx = self.quad[3].x() - self.quad[0].x()
-        hy = self.quad[3].y() - self.quad[0].y()
+        """把图像坐标点投影到文本主方向上 → t∈[0,1]（超出则夹住）。"""
+        if self.vertical:
+            vx = self.quad[3].x() - self.quad[0].x()
+            vy = self.quad[3].y() - self.quad[0].y()
+            hx = self.quad[1].x() - self.quad[0].x()
+            hy = self.quad[1].y() - self.quad[0].y()
+        else:
+            vx = self.quad[1].x() - self.quad[0].x()
+            vy = self.quad[1].y() - self.quad[0].y()
+            hx = self.quad[3].x() - self.quad[0].x()
+            hy = self.quad[3].y() - self.quad[0].y()
         px = pos.x() - self.quad[0].x()
         py = pos.y() - self.quad[0].y()
         vv = vx * vx + vy * vy
@@ -143,18 +161,19 @@ class OcrGraphicsTextItem(QGraphicsItem):
 
     # -------------------------------------------------- 绘制
     def paint(self, p, option, widget=None):
-        """只在选中时画逐字符高亮。
-
-        PixPin 的 OCR 图层默认**不可见**（不画常驻框）：一屏文字全被蓝线框住
-        既吵又盖住原图内容。命中判定不看绘制，不画框照样能选字。
-        """
-        if not self.has_selection():
+        """只在选中或 Ctrl+F 搜词命中时画逐字符高亮（默认无框不遮原图）。"""
+        if not self.has_selection() and not self._search_spans:
             return
         p.setRenderHint(p.RenderHint.Antialiasing, True)
         p.setPen(Qt.NoPen)
-        p.setBrush(QBrush(HILITE))
-        for i in range(self.sel_start, self.sel_end + 1):
-            p.drawPolygon(self.char_quad(i))
+        for s0, s1, is_active in self._search_spans:
+            p.setBrush(QBrush(SEARCH_ACTIVE if is_active else SEARCH_HILITE))
+            for i in range(max(0, s0), min(len(self.text), s1 + 1)):
+                p.drawPolygon(self.char_quad(i))
+        if self.has_selection():
+            p.setBrush(QBrush(HILITE))
+            for i in range(self.sel_start, self.sel_end + 1):
+                p.drawPolygon(self.char_quad(i))
 
 
 class OcrTextItemLayer(QGraphicsItem):
@@ -181,7 +200,9 @@ class OcrTextItemLayer(QGraphicsItem):
             text = (b.get("text") or "").strip()
             if not text:
                 continue
-            it = OcrGraphicsTextItem(b["quad"], text, b.get("score", 0.0), self)
+            it = OcrGraphicsTextItem(
+                b["quad"], text, b.get("score", 0.0), self,
+                vertical=bool(b.get("vertical", False)))
             self.items.append(it)
         # 阅读序：先按行带（y//12）再按 x —— 与旧实现一致，保证跨块选择顺序正确
         self.items.sort(key=lambda it: (int(it.quad[0].y()) // 12, it.quad[0].x()))
@@ -290,6 +311,46 @@ class OcrTextItemLayer(QGraphicsItem):
 
     def has_selection(self) -> bool:
         return bool(self.selection_ranges())
+
+    def selection_scene_rect(self) -> QRectF:
+        """当前选中字符在 scene 中的外接矩形（供贴图划词气泡定位用）。"""
+        r = QRectF()
+        for it, a, b in self.selection_ranges():
+            for i in range(a, b + 1):
+                for pt in it.char_quad(i):
+                    pr = QRectF(pt.x(), pt.y(), 1, 1)
+                    r = pr if r.isNull() else r.united(pr)
+        return r
+
+    # -------------------------------------------------- Ctrl+F 搜词高亮
+    def search_matches(self, keyword: str) -> list[tuple[int, int, int]]:
+        """大小写不敏感查找所有命中字符区间 → [(item_idx, start, end)]。"""
+        kw = (keyword or "").strip().lower()
+        if not kw:
+            return []
+        hits = []
+        L = len(kw)
+        for idx, it in enumerate(self.items):
+            low = it.text.lower()
+            pos = 0
+            while True:
+                k = low.find(kw, pos)
+                if k < 0:
+                    break
+                hits.append((idx, k, k + L - 1))
+                pos = k + L
+        return hits
+
+    def set_search_highlights(self, matches: list, active_idx: int = -1):
+        by_item = {}
+        for mi, (idx, s0, s1) in enumerate(matches):
+            by_item.setdefault(idx, []).append((s0, s1, mi == active_idx))
+        for idx, it in enumerate(self.items):
+            it.set_search_spans(by_item.get(idx, []))
+
+    def clear_search_highlights(self):
+        for it in self.items:
+            it.set_search_spans([])
 
     def _apply_selection(self, a_t, b_t):
         """把 (item,char) 区间铺到各 item：同一块取两点间，跨块按阅读序。"""

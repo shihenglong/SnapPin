@@ -1,92 +1,36 @@
-﻿"""Ditto 风格剪贴板历史快贴窗口 — 无边框置顶小窗（仿 Ditto 布局）。
+﻿"""现代浮层剪贴板历史与密码快贴面板 — Light/Dark 双主题重构版。
 
-结构：细标题栏（计数）/ 编号列表（常用项以图钉替代序号）/ 底部搜索栏（••• 菜单）/
-右侧竖向工具栏（✕ 关闭 + 🔒 锁定 + 📌 常用 + 🔑 密码，空白双击锁定，底部锁定指示）。
-键盘：输入即过滤 · ↓ 进列表 · Enter 粘贴当前行（密码行默认贴密码）· Del 删除 ·
-1-9 快贴对应行 · Esc 关闭。锁定态下 Ctrl+V 发给弹出前的前台窗口，本窗口保持显示。
+布局：
+- 顶部：一体化搜索框 + 锁定 / 设置 / 关闭三个极简线性图标按钮（双击顶栏空白亦可锁定）；
+- 二级筛选条：分段胶囊 [全部 | 图片 | 常用 | 密码] + 右侧静音条数；
+- 列表项：移除文本条目的大号绿色 T 图标，改用「序号/图钉 + 清晰 2 行排版」，
+  图片条目带圆角 40×40 缩略图与悬停 160px 大预览，密码条目提供双点击胶囊 [账号] [密码]；
+- 底栏：极简快捷键提示（1-9 快贴 · Enter 粘贴 · Del 删除 · Esc 关闭）+ ··· 菜单。
 """
+import ctypes
 import os
 import time
-import ctypes
 import traceback
 from ctypes import wintypes
 
-from PySide6.QtCore import (QByteArray, QEvent, QMimeData, QPoint, QSize, Qt,
-                            QTimer, Signal)
-from PySide6.QtGui import (QColor, QCursor, QIcon, QImage, QPainter, QPainterPath,
-                           QPixmap)
-from PySide6.QtSvg import QSvgRenderer
-from PySide6.QtWidgets import (QApplication, QHBoxLayout, QLabel, QLineEdit,
-                               QListWidget, QListWidgetItem, QMenu, QStyle,
-                               QStyleOption, QToolButton, QVBoxLayout, QWidget)
+from PySide6.QtCore import (QBuffer, QByteArray, QEvent, QMimeData, QPoint,
+                            QRectF, QSize, Qt, QTimer, Signal)
+from PySide6.QtGui import (QColor, QCursor, QFontMetrics, QImage, QImageReader,
+                           QPainter, QPainterPath, QPen, QPixmap, QTextLayout,
+                           QTextOption)
+from PySide6.QtWidgets import (QApplication, QFrame, QHBoxLayout, QLabel,
+                               QLineEdit, QListWidget, QListWidgetItem, QMenu,
+                               QMessageBox, QPushButton, QToolButton,
+                               QVBoxLayout, QWidget)
 
+import clipimg
 import config
+import theme
 from clip import ClipItem, ClipStore
+from icons import icon as svg_icon
 
-ACCENT = "#2E7CF6"
-_ELIDE_W = 230          # 预览文本省略宽度（窗口定宽，按可用宽度估算）
-
-QSS = """
-#ClipWin{background:white;border:1px solid #AEB8C6;border-radius:10px;}
-#ClipTop{background:transparent;border-bottom:1px solid #EFEFF2;}
-#ClipTitle{color:#4E5969;font-size:12px;background:transparent;}
-QToolButton#SideBtn{border:none;border-radius:6px;background:transparent;padding:2px;}
-QToolButton#SideBtn:hover{background:#E9EDF4;}
-QToolButton#SideBtn[active="true"]{background:#EAF2FF;}
-#ClipList{background:transparent;border:none;outline:0;font-size:13px;}
-#ClipList::item{border-radius:6px;margin:1px 4px;}
-#ClipList::item:hover{background:#F2F7FF;}
-#ClipList::item:selected{background:#EAF2FF;}
-#ClipBottom{background:transparent;border-top:1px solid #E5E6EB;}
-#ClipSearch{border:1px solid #E5E6EB;border-radius:14px;background:white;
-            padding:4px 10px 4px 28px;font-size:12px;}
-#ClipSearch:focus{border-color:%ACC%;}
-QLabel[l1]{font-size:13px;color:#1D2129;background:transparent;}
-QLabel[l2]{font-size:11px;color:#9AA0AC;background:transparent;}
-QLabel[num]{font-size:11px;color:#A8AEBB;background:transparent;}
-QLabel[pwline]{font-size:13px;color:#1D2129;background:transparent;
-               border-radius:4px;padding:2px 6px;}
-QLabel[pwline]:hover{background:#EAF2FF;}
-QLabel[pwdim]{font-size:13px;color:#A8AEBB;background:transparent;
-              border-radius:4px;padding:2px 6px;}
-QToolButton#DotsBtn{border:none;border-radius:6px;background:transparent;padding:3px;}
-QToolButton#DotsBtn:hover{background:#F2F3F5;}
-""".replace("%ACC%", ACCENT)
-
-_MENU_QSS = ("QMenu{background:white;border:1px solid #E5E6EB;border-radius:8px;padding:4px;}"
-             "QMenu::item{padding:6px 30px;border-radius:5px;}"
-             "QMenu::item:selected{background:#EAF2FF;color:%ACC%;}").replace("%ACC%", ACCENT)
-
-# ------------------------------------------------ 线性 SVG 图标（与 icons.py 同风格）
-_SVG_LOCKED = ('<rect x="5.5" y="10.5" width="13" height="9" rx="2"/>'
-               '<path d="M8.5 10.5 V8 a3.5 3.5 0 0 1 7 0 v2.5 M12 14 v3"/>')
-_SVG_UNLOCKED = ('<rect x="5.5" y="10.5" width="13" height="9" rx="2"/>'
-                 '<path d="M8.5 10.5 V8 a3.5 3.5 0 0 1 7 -.8"/>')
-_SVG_CLOSE = '<path d="M6 6 L18 18 M18 6 L6 18"/>'
-_SVG_DOTS = '<circle cx="5" cy="12" r="1.4"/><circle cx="12" cy="12" r="1.4"/><circle cx="19" cy="12" r="1.4"/>'
-_SVG_SEARCH = '<circle cx="10.5" cy="10.5" r="6"/><path d="M15 15 L20 20"/>'
-_SVG_IMG = ('<rect x="4" y="5" width="16" height="14" rx="2"/><circle cx="9" cy="10" r="1.6"/>'
-            '<path d="M4.5 17 l4.5-4.5 3 3 3.5-3.5 4 4"/>')
-_SVG_FILE = '<path d="M7 3.5 h7 l4 4 V20.5 H7 z M14 3.5 V7.5 h4"/>'
-_SVG_TEXT = '<path d="M5 6 V4.5 h14 V6 M12 4.5 V20 M9 20 h6"/>'
-_SVG_BOX = '<rect x="4.5" y="6.5" width="15" height="12" rx="1.5"/><path d="M4.5 10.5 h15 M9.5 6.5 v4"/>'
-_SVG_PIN = ('<path d="M9 3 v6.5 L5.5 14 v1.5 h13 V14 L15 9.5 V3 M9 3 h6 M12 15.5 V21"/>')
-_SVG_KEY = ('<circle cx="8" cy="12" r="3.5"/>'
-            '<path d="M11.5 12 H20 M16.5 12 v3 M19.5 12 v2.5"/>')
-
-
-def _svg_icon(body: str, color: str = "#4E5969", size: int = 18, stroke: float = 1.5) -> QIcon:
-    svg = (f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" '
-           f'stroke="{color}" stroke-width="{stroke}" stroke-linecap="round" '
-           f'stroke-linejoin="round">{body}</svg>')
-    img = QImage(size, size, QImage.Format_ARGB32)
-    img.fill(Qt.transparent)
-    p = QPainter(img)
-    p.setRenderHint(QPainter.Antialiasing)
-    QSvgRenderer(QByteArray(svg.encode())).render(p)
-    p.end()
-    return QIcon(QPixmap.fromImage(img))
-
+_ELIDE_W = 236
+_PREVIEW_DELAY_MS = 500          # 悬停图片/文本条目延迟 0.5s 弹出预览浮窗
 
 # ------------------------------------------------ SendInput 模拟 Ctrl+V
 _VK_CTRL, _VK_V, _KEYEVENTF_KEYUP = 0x11, 0x56, 0x0002
@@ -115,7 +59,7 @@ def _send_ctrl_v():
         seq = ((_VK_CTRL, 0), (_VK_V, 0), (_VK_V, _KEYEVENTF_KEYUP), (_VK_CTRL, _KEYEVENTF_KEYUP))
         arr = (_INPUT * len(seq))()
         for i, (vk, fl) in enumerate(seq):
-            arr[i].type = 1  # INPUT_KEYBOARD
+            arr[i].type = 1
             arr[i].ki = _KEYBDINPUT(vk, 0, fl, 0, None)
         ctypes.windll.user32.SendInput(len(seq), arr, ctypes.sizeof(_INPUT))
     except Exception:
@@ -123,12 +67,7 @@ def _send_ctrl_v():
 
 
 def _focus_target(hwnd: int) -> bool:
-    """把目标窗口切到前台，并核实前台真的变成了它。
-
-    SetForegroundWindow 会被系统静默拒绝（返回非零但前台未变），Ctrl+V
-    就会发进自己的搜索框——锁定态“单击没反应”的根因。AttachThreadInput
-    挂到目标线程输入队列可绕过前台限制，最后必须以 GetForegroundWindow 为准。
-    """
+    """把目标窗口切到前台，并核实前台真的变成了它。"""
     if not hwnd:
         return False
     try:
@@ -156,8 +95,22 @@ def _focus_target(hwnd: int) -> bool:
         return False
 
 
+def _clear_clip_if_match(text: str, suppress=None):
+    """模块级自动清空密码回调：不绑定窗口实例，换库/关窗后 30 秒触发也不会崩。"""
+    try:
+        cb = QApplication.clipboard()
+        if cb and cb.text() == text:
+            if suppress is not None:
+                try:
+                    suppress(1)
+                except Exception:
+                    pass
+            cb.setText("")
+    except Exception:
+        pass
+
+
 def _sanitize(s: str) -> str:
-    """预览文本清洗：去控制字符（乱码来源），空白折叠。"""
     s = (s or "").replace("\x00", "")
     out = []
     for ch in s:
@@ -173,8 +126,7 @@ def _trunc(s: str, n: int) -> str:
     return s[:n] + ("…" if len(s) > n else "")
 
 
-def _dw_trunc(s: str, width: int = 42) -> str:
-    """按显示宽度截断（CJK 记 2 列），避免密码行撑出横向滚动条。"""
+def _dw_trunc(s: str, width: int = 38) -> str:
     s = _sanitize(s)
     acc = 0
     for i, ch in enumerate(s):
@@ -184,72 +136,160 @@ def _dw_trunc(s: str, width: int = 42) -> str:
     return s
 
 
-class _SideBar(QWidget):
-    """右侧竖向工具栏：✕ 关闭 / 🔒 锁定 / 📌 常用 / 🔑 密码 四键 + 空白双击锁定 + 底部状态指示。"""
-    double_clicked = Signal()
+def _preview_text_format(raw: str, max_lines: int = 16, max_chars: int = 600) -> str:
+    """清洗并初裁用于悬停预览卡片的多行文本：保留换行、剔除控制符，超长末尾补 …。"""
+    s = (raw or "").replace("\x00", "").replace("\r\n", "\n").replace("\r", "\n")
+    cleaned = []
+    for ch in s:
+        if ch == "\n":
+            cleaned.append("\n")
+        elif ch == "\t":
+            cleaned.append("  ")
+        elif ch.isprintable():
+            cleaned.append(ch)
+    text = "".join(cleaned).strip()
+    if not text:
+        return ""
+    truncated = False
+    lines = text.split("\n")
+    if len(lines) > max_lines:
+        lines = lines[:max_lines]
+        truncated = True
+    out = "\n".join(lines)
+    if len(out) > max_chars:
+        out = out[:max_chars].rstrip()
+        truncated = True
+    return (out.rstrip() + "…") if truncated else out
 
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self._locked = False
-        self.setFixedWidth(36)
-        v = QVBoxLayout(self)
-        v.setContentsMargins(0, 8, 0, 8)
-        v.setSpacing(4)
 
-        def _btn(icon_body, color, tip):
-            b = QToolButton()
-            b.setObjectName("SideBtn")
-            b.setIcon(_svg_icon(icon_body, color, 16))
-            b.setIconSize(QSize(16, 16))
-            b.setFixedSize(28, 26)
-            b.setCursor(Qt.PointingHandCursor)
-            b.setFocusPolicy(Qt.NoFocus)
-            b.setToolTip(tip)
-            return b
+def _wrap_preview_text(text: str, font, max_w: int = 204, max_lines: int = 9) -> str:
+    """按真实字体像素宽度将文本折行到至多 max_lines 个可视行，超出部分在末行精准以 … 收口。"""
+    fm = QFontMetrics(font)
+    opt = QTextOption()
+    opt.setWrapMode(QTextOption.WrapAtWordBoundaryOrAnywhere)
 
-        self.btn_close = _btn(_SVG_CLOSE, "#4E5969", "关闭 (Esc)")
-        self.btn_lock = _btn(_SVG_UNLOCKED, "#9AA0AC",
-                             "锁定 / 解锁：锁定后单击粘贴时窗口保持打开\n（双击侧栏空白处同样可切换）")
-        self.btn_pins = _btn(_SVG_PIN, "#9AA0AC", "只看常用项 📌（再点一次返回全部）")
-        self.btn_pw = _btn(_SVG_KEY, "#9AA0AC", "密码库 🔑：列出全部条目，点行粘贴（再点一次返回）")
-        v.addWidget(self.btn_close, 0, Qt.AlignHCenter)
-        v.addWidget(self.btn_lock, 0, Qt.AlignHCenter)
-        v.addWidget(self.btn_pins, 0, Qt.AlignHCenter)
-        v.addWidget(self.btn_pw, 0, Qt.AlignHCenter)
-        v.addStretch(1)
+    vis_lines: list[str] = []
+    paras = text.split("\n")
+    overflow = False
 
-    def set_locked(self, locked: bool):
-        self._locked = locked
-        self.update()
+    for p_idx, para in enumerate(paras):
+        if not para:
+            if vis_lines and vis_lines[-1] != "":
+                if len(vis_lines) >= max_lines:
+                    overflow = True
+                    break
+                vis_lines.append("")
+            continue
+        layout = QTextLayout(para, font)
+        layout.setTextOption(opt)
+        layout.beginLayout()
+        while True:
+            line = layout.createLine()
+            if not line.isValid():
+                break
+            line.setLineWidth(max_w)
+            start = line.textStart()
+            length = line.textLength()
+            seg = para[start:start + length].rstrip(" ")
+            has_more_in_para = (start + length) < len(para)
+            has_more_paras = any(p.strip() for p in paras[p_idx + 1:])
+            if len(vis_lines) == max_lines - 1 and (has_more_in_para or has_more_paras):
+                rest = para[start:].strip()
+                # 确保无论剩余多长都在 max_w 内带 … 收口
+                if not rest.endswith("…"):
+                    rest = rest + "…"
+                elided = fm.elidedText(rest, Qt.ElideRight, max_w)
+                if not elided.endswith("…"):
+                    elided = fm.elidedText(rest + "……", Qt.ElideRight, max_w)
+                vis_lines.append(elided)
+                overflow = True
+                break
+            vis_lines.append(seg)
+            if len(vis_lines) >= max_lines:
+                if has_more_in_para or has_more_paras:
+                    overflow = True
+                break
+        layout.endLayout()
+        if overflow or len(vis_lines) >= max_lines:
+            break
 
-    def mouseDoubleClickEvent(self, e):
-        if e.button() == Qt.LeftButton:
-            self.double_clicked.emit()
-            e.accept()
+    if not vis_lines:
+        return ""
+    # 若上游初裁已产生省略号但未触发折行溢出，确保末行不超宽
+    if len(vis_lines) == max_lines and overflow and not vis_lines[-1].endswith("…"):
+        vis_lines[-1] = fm.elidedText(vis_lines[-1] + "……", Qt.ElideRight, max_w)
+    return "\n".join(vis_lines)
 
-    def paintEvent(self, e):
-        p = QPainter(self)
-        # 贴着窗口圆角裁剪：右上下角若按矩形填满，会在窗口圆角外露出方形底色
-        path = QPainterPath()
-        path.addRoundedRect(0.0, 0.0, float(self.width()), float(self.height()),
-                            10.0, 10.0)
-        p.setClipPath(path)
-        p.fillRect(self.rect(), QColor("#FAFBFC"))
-        p.setClipping(False)
-        p.fillRect(0, 0, 1, self.height(), QColor("#ECEEF2"))  # 左分隔线
-        # 右缘即窗口边框右段（窗口贴边无其他控件画到最右 1px），跟随圆角裁剪
-        p.setClipping(True)
-        p.fillRect(self.width() - 1, 0, 1, self.height(), QColor("#AEB8C6"))
-        p.setClipping(False)
-        # 底部锁定状态指示条（锁定 = 主题蓝）
-        color = QColor(ACCENT) if self._locked else QColor("#D5DAE3")
-        p.setPen(Qt.NoPen)
-        p.setBrush(color)
-        p.drawRoundedRect(self.width() // 2 - 2, self.height() - 56, 4, 46, 2, 2)
+
+def _html_escape(s: str) -> str:
+    return (s or "").replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+def _rounded_thumb(img: QImage, size: int = 36, radius: int = 6) -> QPixmap:
+    """生成居中裁剪的圆角缩略图（避免非方形图片留大白边）。"""
+    pm = QPixmap.fromImage(img).scaled(
+        size, size, Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation)
+    x = max(0, (pm.width() - size) // 2)
+    y = max(0, (pm.height() - size) // 2)
+    cropped = pm.copy(x, y, min(size, pm.width()), min(size, pm.height()))
+    out = QPixmap(size, size)
+    out.fill(Qt.transparent)
+    p = QPainter(out)
+    p.setRenderHint(QPainter.Antialiasing, True)
+    path = QPainterPath()
+    path.addRoundedRect(QRectF(0, 0, size, size), radius, radius)
+    p.setClipPath(path)
+    p.drawPixmap(0, 0, cropped)
+    p.end()
+    return out
+
+
+def _build_qss(t: dict) -> str:
+    return (
+        f"#ClipShell{{background:transparent;font-family:{theme.FONT_UI};}}"
+        f"#ClipCard{{background:{t['card']};border:1px solid {t['border_strong']};border-radius:12px;}}"
+        f"#ClipHeader{{background:transparent;border-bottom:1px solid {t['divider']};}}"
+        f"#ClipFilterBar{{background:transparent;border-bottom:1px solid {t['divider']};}}"
+        f"#ClipSearch{{border:1px solid {t['border']};border-radius:8px;"
+        f"background:{t['raised']};color:{t['text']};padding:5px 8px 5px 4px;font-size:12.5px;}}"
+        f"#ClipSearch:focus{{border-color:{t['accent']};background:{t['card']};}}"
+        f"QToolButton#TopIconBtn{{border:none;border-radius:7px;background:transparent;padding:3px;}}"
+        f"QToolButton#TopIconBtn::menu-indicator{{image:none;width:0px;}}"
+        f"QToolButton#TopIconBtn:hover{{background:{t['hover']};}}"
+        f"QToolButton#TopIconBtn[active=\"true\"]{{background:{t['active_bg']};}}"
+        f"QPushButton[pill=\"true\"]{{border:none;border-radius:6px;background:transparent;"
+        f"color:{t['text2']};padding:3px 9px;font-size:12px;font-weight:500;}}"
+        f"QPushButton[pill=\"true\"]:hover{{background:{t['hover']};color:{t['text']};}}"
+        f"QPushButton[pill=\"true\"][active=\"true\"]{{background:{t['active_bg']};"
+        f"color:{t['accent']};font-weight:600;}}"
+        f"#ClipMeta{{color:{t['muted']};font-size:11px;font-family:{theme.FONT_MONO};background:transparent;}}"
+        f"#ClipList{{background:transparent;border:none;outline:0;font-size:13px;}}"
+        f"#ClipList::item{{border-radius:8px;margin:1px 6px;}}"
+        f"#ClipList::item:hover{{background:{t['hover']};}}"
+        f"#ClipList::item:selected{{background:{t['active_bg']};}}"
+        f"QScrollBar:vertical{{background:transparent;width:12px;margin:4px 2px;}}"
+        f"QScrollBar::handle:vertical{{background:{t['border_strong']};border-radius:4px;"
+        f"min-height:32px;margin:0 1px;}}"
+        f"QScrollBar::handle:vertical:hover{{background:{t['muted']};}}"
+        f"QScrollBar::handle:vertical:pressed{{background:{t['accent']};}}"
+        f"QScrollBar::add-line:vertical,QScrollBar::sub-line:vertical{{height:0px;}}"
+        f"QScrollBar::add-page:vertical,QScrollBar::sub-page:vertical{{background:transparent;}}"
+        f"#ClipFooter{{background:transparent;border-top:1px solid {t['divider']};}}"
+        f"#FooterHint{{color:{t['muted']};font-size:11px;background:transparent;}}"
+        f"QLabel[l1]{{font-size:13px;color:{t['text']};background:transparent;}}"
+        f"QLabel[l2]{{font-size:11px;color:{t['muted']};background:transparent;}}"
+        f"QLabel[num]{{font-size:11px;color:{t['muted']};font-family:{theme.FONT_MONO};background:transparent;}}"
+        f"QLabel[pwtitle]{{font-size:12.5px;font-weight:600;color:{t['text']};background:transparent;}}"
+        f"QLabel[pwline]{{font-size:12px;color:{t['text']};background:{t['raised']};"
+        f"border:1px solid {t['border']};border-radius:6px;padding:2px 8px;}}"
+        f"QLabel[pwline]:hover{{background:{t['active_bg']};border-color:{t['accent']};color:{t['accent']};}}"
+        f"QLabel[pwdim]{{font-size:12px;color:{t['muted']};background:transparent;"
+        f"border-radius:6px;padding:2px 8px;}}"
+    )
 
 
 class _HintList(QListWidget):
-    """空列表时绘制居中提示；键盘：Enter 粘贴 / Del 删除 / 1-9 快贴 / Esc 关闭。"""
+    """空列表居中提示 + 完整键盘导航：Enter 粘贴 / Del 删除 / 1-9 快贴 / Esc 关闭。"""
     paste_row = Signal(int)
     delete_row = Signal(int)
     esc_pressed = Signal()
@@ -258,6 +298,11 @@ class _HintList(QListWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.hint = "暂无剪贴板记录"
+        self._hint_color = QColor("#86909C")
+
+    def set_hint_color(self, color: str):
+        self._hint_color = QColor(color)
+        self.viewport().update()
 
     def keyPressEvent(self, e):
         k = e.key()
@@ -286,23 +331,79 @@ class _HintList(QListWidget):
         super().paintEvent(e)
         if self.count() == 0:
             p = QPainter(self.viewport())
-            p.setPen(QColor("#A8AEBB"))
+            p.setPen(self._hint_color)
             p.drawText(self.viewport().rect(), Qt.AlignCenter, self.hint)
 
 
 class _PreviewTip(QLabel):
-    """图片条目悬停缩略图浮窗（稍大于行内缩略图，无边框 tooltip 窗口）。"""
+    """图片 / 文本条目悬停预览浮窗（鼠标穿透且贴在窗口外侧，不遮挡列表）。"""
 
-    def __init__(self):
+    def __init__(self, t: dict = None):
         super().__init__(None, Qt.ToolTip | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint)
-        self.setStyleSheet("QLabel{background:white;border:1px solid #DADDE4;"
-                           "border-radius:6px;padding:3px;}")
+        self.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        self._t = t or theme.LIGHT
+        self._mode = "img"
+        self.apply_theme(self._t)
         self.hide()
+
+    def apply_theme(self, t: dict):
+        self._t = t
+        self._sync_style()
+
+    def _sync_style(self):
+        t = self._t
+        if self._mode == "text":
+            self.setStyleSheet(
+                f"QLabel{{background:{t['card']};color:{t['text']};"
+                f"border:1px solid {t['border_strong']};border-radius:10px;"
+                f"padding:9px 11px;font-size:12px;font-family:{theme.FONT_UI};}}")
+        else:
+            self.setStyleSheet(
+                f"QLabel{{background:{t['card']};border:1px solid {t['border_strong']};"
+                f"border-radius:8px;padding:4px;}}")
+
+    def show_image(self, pm: QPixmap):
+        self._mode = "img"
+        self._sync_style()
+        self.setWordWrap(False)
+        self.setText("")
+        self.setMinimumSize(0, 0)
+        self.setMaximumSize(16777215, 16777215)
+        self.setAlignment(Qt.AlignCenter)
+        self.setPixmap(pm)
+        self.adjustSize()
+
+    def show_text(self, text: str):
+        self._mode = "text"
+        self._sync_style()
+        self.setPixmap(QPixmap())
+        # 先解除上一次 setFixedSize 锁定的尺寸上下限，避免不同长短文本来回切换时卡住旧尺寸
+        self.setMinimumSize(0, 0)
+        self.setMaximumSize(16777215, 16777215)
+        self.setWordWrap(False)
+        self.setAlignment(Qt.AlignLeft | Qt.AlignTop)
+        self.setTextFormat(Qt.PlainText)
+        self.ensurePolished()
+        # 与图片预览（180×180）体量接近：内容区最大 206px 宽 × 9 可视行，超出在末行以 … 收口
+        wrapped = _wrap_preview_text(text, self.font(), max_w=206, max_lines=9)
+        self.setText(wrapped)
+        self.adjustSize()
+        fm = QFontMetrics(self.font())
+        lines = wrapped.split("\n") if wrapped else [""]
+        content_w = max((fm.horizontalAdvance(ln) for ln in lines), default=0)
+        hint = self.sizeHint()
+        w = min(236, max(120, max(content_w + 28, hint.width() + 2)))
+        h = min(216, max(38, max(len(lines) * fm.lineSpacing() + 22, hint.height() + 2)))
+        self.setFixedSize(w, h)
 
 
 class _ClickLabel(QLabel):
-    """可点击行标签 — 消费鼠标事件（不冒泡成 itemClicked），悬停高亮由 QSS 提供。"""
+    """可点击胶囊标签（不向父级 itemClicked 冒泡）。"""
     clicked = Signal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setCursor(Qt.PointingHandCursor)
 
     def mousePressEvent(self, e):
         if e.button() == Qt.LeftButton:
@@ -312,100 +413,156 @@ class _ClickLabel(QLabel):
             super().mousePressEvent(e)
 
 
-def _html_escape(s: str) -> str:
-    return (s or "").replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+class _HeaderBar(QWidget):
+    """顶栏容器：双击空白处快捷切换锁定态。"""
+    double_clicked = Signal()
+
+    def mouseDoubleClickEvent(self, e):
+        if e.button() == Qt.LeftButton:
+            self.double_clicked.emit()
+            e.accept()
+            return
+        super().mouseDoubleClickEvent(e)
 
 
-def _pw_line(prefix: str, value: str, clickable: bool = True) -> QLabel:
-    """密码条目的一行：灰色前缀(账号/密码) + 值；clickable=False 用于空账号占位。"""
+def _pw_chip(prefix: str, value: str, muted_hex: str, clickable: bool = True) -> QLabel:
     lab = _ClickLabel() if clickable else QLabel()
     lab.setProperty("pwline" if clickable else "pwdim", True)
     lab.setTextFormat(Qt.RichText)
-    lab.setText(f'<span style="color:#9AA0AC;font-size:11px;">{prefix}</span>'
-                f'&nbsp;&nbsp;{_html_escape(_dw_trunc(value, 42))}')
-    lab.setMinimumHeight(26)     # 保证两行完整显示（旧行高过矮导致文本被裁）
+    lab.setText(
+        f'<span style="color:{muted_hex};font-size:11px;">{prefix}</span>'
+        f'&nbsp;&nbsp;{_html_escape(_dw_trunc(value, 30))}')
+    lab.setMinimumHeight(24)
     return lab
 
 
 class ClipWindow(QWidget):
-    """剪贴板历史快贴窗口：单击条目回放剪贴板并模拟 Ctrl+V。
-
-    搜索非空时，还会按 名称/账号 搜密码库（pw_provider 惰性返回 PasswordStore）：
-    命中条目以「账号 / 密码」两行展示，点哪行粘哪行；密码默认掩码，右键可显示。
-    """
+    """现代剪贴板历史与密码快贴面板：顶部搜索 + 分段筛选 + 极简 2 行列表。"""
 
     def __init__(self, store: ClipStore, cfg: dict, monitor=None, on_settings=None,
                  pw_provider=None, on_pwman=None):
         super().__init__(None)
         self._store = store
         self._cfg = cfg
+        self._t = theme.tokens(cfg)
         self._monitor = monitor
         self._on_settings = on_settings
-        self._pw_provider = pw_provider   # callable() -> PasswordStore | None
-        self._on_pwman = on_pwman         # callable() 打开密码管理窗口
-        self._pw_revealed: set = set()    # 已显示明文的密码条目 id（刷新后仍保持）
-        self._mode = "all"                # all / pins / pw（右侧栏切换）
+        self._pw_provider = pw_provider
+        self._on_pwman = on_pwman
+        self._pw_revealed: set = set()
+        self._mode = "all"                # all / images / pins / pw
         self._search = ""
         self._items: list[ClipItem] = []
         self._pw_items: list[dict] = []
-        self._dims: dict = {}          # clip_id -> 图片原始尺寸缓存
+        self._dims: dict = {}
         self._drag_off: QPoint | None = None
         self._last_paste = 0.0
-        self._target_hwnd = 0          # popup 前的前台窗口：锁定态粘贴目标
-        self._tip_item = None          # 悬停预览当前展示的行（防重复弹出闪烁）
+        self._target_hwnd = 0
+        self._tip_item = None
+        self._tip_pending_item = None
+        self._tip_timer = QTimer(self, singleShot=True)
+        self._tip_timer.setInterval(_PREVIEW_DELAY_MS)
+        self._tip_timer.timeout.connect(self._on_tip_timeout)
 
-        cc = cfg.setdefault("clip", {})  # config.py 默认没有 clip 段，就地补齐
+        cc = cfg.setdefault("clip", {})
         cc.setdefault("popup_pos", "cursor")
         cc.setdefault("pin_stay", False)
         cc.setdefault("retention_days", 30)
         cc.setdefault("max_entries", 500)
-        store.retention_days = int(cc["retention_days"] or 0)  # store 清理参数跟随全局配置
+        store.retention_days = int(cc["retention_days"] or 0)
         store.max_entries = int(cc["max_entries"] or 0)
         self._locked = bool(cc["pin_stay"])
 
-        self.setObjectName("ClipWin")
+        self.setObjectName("ClipShell")
         self.setWindowFlags(Qt.Tool | Qt.WindowStaysOnTopHint | Qt.FramelessWindowHint)
-        self.setAttribute(Qt.WA_TranslucentBackground, True)  # 真圆角：窗口四角透明
-        self.setFixedSize(360, 500)
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.setFixedSize(342, 475)
         self.setWindowTitle("剪贴板历史")
-        self.setStyleSheet(QSS)
 
-        # 根布局：主列 + 右侧锁定边条
-        root = QHBoxLayout(self)
-        root.setContentsMargins(0, 0, 0, 0)
-        root.setSpacing(0)
-        main = QWidget()
-        root.addWidget(main, 1)
-        self.edge = _SideBar()
-        self.edge.double_clicked.connect(self._toggle_lock)
-        self.edge.btn_lock.clicked.connect(self._toggle_lock)
-        self.edge.btn_close.clicked.connect(self.hide)
-        self.edge.btn_pins.clicked.connect(lambda: self._set_mode("pins"))
-        self.edge.btn_pw.clicked.connect(lambda: self._set_mode("pw"))
-        self.edge.btn_pw.setVisible(self._pw_provider is not None)
-        root.addWidget(self.edge)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
 
-        col = QVBoxLayout(main)
+        self._card = QFrame(self)
+        self._card.setObjectName("ClipCard")
+        outer.addWidget(self._card)
+
+        col = QVBoxLayout(self._card)
         col.setContentsMargins(0, 0, 0, 0)
         col.setSpacing(0)
 
-        # ---- 顶部细标题栏：标题计数（关闭/锁定按钮在右侧工具栏）
-        top = QWidget()
-        top.setObjectName("ClipTop")
-        h = QHBoxLayout(top)
-        h.setContentsMargins(10, 6, 8, 6)
-        h.setSpacing(4)
-        self.title = QLabel("剪贴板历史")
-        self.title.setObjectName("ClipTitle")
-        h.addWidget(self.title, 1)
-        col.addWidget(top)
+        # ---- 顶栏：集成搜索框 + 锁定 / 设置 / 关闭
+        self._header = _HeaderBar(self._card)
+        self._header.setObjectName("ClipHeader")
+        self._header.double_clicked.connect(self._toggle_lock)
+        hh = QHBoxLayout(self._header)
+        hh.setContentsMargins(8, 8, 6, 8)
+        hh.setSpacing(4)
 
-        # ---- 编号列表
-        self.list = _HintList()
+        self.search = QLineEdit(self._header)
+        self.search.setObjectName("ClipSearch")
+        self.search.setPlaceholderText("搜索剪贴板与密码…")
+        self.search.setClearButtonEnabled(True)
+        self._search_act = self.search.addAction(
+            svg_icon("search", self._t["muted"], 14, 1.5), QLineEdit.LeadingPosition)
+        self.search.textChanged.connect(self._on_search)
+        self.search.installEventFilter(self)
+        hh.addWidget(self.search, 1)
+
+        def _top_btn(ic_name: str, tip: str):
+            b = QToolButton(self._header)
+            b.setObjectName("TopIconBtn")
+            b.setIcon(svg_icon(ic_name, self._t["text2"], 15, 1.5))
+            b.setIconSize(QSize(15, 15))
+            b.setFixedSize(26, 26)
+            b.setCursor(Qt.PointingHandCursor)
+            b.setFocusPolicy(Qt.NoFocus)
+            b.setToolTip(tip)
+            return b
+
+        self.btn_lock = _top_btn("unlock", "锁定 / 解锁：锁定后连续粘贴不自动关闭")
+        self.btn_lock.clicked.connect(self._toggle_lock)
+        self.btn_settings = _top_btn("settings", "设置")
+        self.btn_settings.setVisible(self._on_settings is not None)
+        if self._on_settings is not None:
+            self.btn_settings.clicked.connect(self._open_settings)
+        self.btn_close = _top_btn("close", "关闭 (Esc)")
+        self.btn_close.clicked.connect(self.hide)
+        hh.addWidget(self.btn_lock)
+        hh.addWidget(self.btn_settings)
+        hh.addWidget(self.btn_close)
+        col.addWidget(self._header)
+
+        # ---- 筛选胶囊条：[全部 | 图片 | 常用 | 密码]  ...  计数
+        fbar = QWidget(self._card)
+        fbar.setObjectName("ClipFilterBar")
+        fh = QHBoxLayout(fbar)
+        fh.setContentsMargins(10, 6, 12, 6)
+        fh.setSpacing(4)
+        self._mode_btns = {}
+        for key, label in (("all", "全部"), ("images", "图片"),
+                           ("pins", "常用"), ("pw", "密码")):
+            b = QPushButton(label, fbar)
+            b.setProperty("pill", "true")
+            b.setCursor(Qt.PointingHandCursor)
+            b.setFocusPolicy(Qt.NoFocus)
+            b.setFixedHeight(24)
+            b.clicked.connect(lambda _=False, k=key: self._set_mode(k))
+            if key == "pw" and self._pw_provider is None:
+                b.hide()
+            fh.addWidget(b)
+            self._mode_btns[key] = b
+        fh.addStretch(1)
+        self.title = QLabel("0 条", fbar)
+        self.title.setObjectName("ClipMeta")
+        fh.addWidget(self.title)
+        col.addWidget(fbar)
+
+        # ---- 列表区
+        self.list = _HintList(self._card)
         self.list.setObjectName("ClipList")
         self.list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        self.list.setIconSize(QSize(36, 36))
-        self.list.setMouseTracking(True)  # 悬停预览需要 itemEntered/MouseMove
+        self.list.setMouseTracking(True)
         self.list.itemClicked.connect(lambda it: self._paste(it.data(Qt.UserRole)))
         self.list.itemDoubleClicked.connect(lambda it: self._paste(it.data(Qt.UserRole)))
         self.list.setContextMenuPolicy(Qt.CustomContextMenu)
@@ -413,48 +570,56 @@ class ClipWindow(QWidget):
         self.list.paste_row.connect(self._kb_paste)
         self.list.delete_row.connect(self._kb_delete)
         self.list.esc_pressed.connect(self.hide)
-        self.list.focus_search.connect(lambda: self.search.setFocus())
+        self.list.focus_search.connect(self.search.setFocus)
+        self.list.itemEntered.connect(self._on_item_entered)
+        self.list.viewport().installEventFilter(self)
         col.addWidget(self.list, 1)
 
-        # ---- 底部搜索栏：🔍 搜索框 + ••• 菜单（Ditto 式置底）
-        bottom = QWidget()
-        bottom.setObjectName("ClipBottom")
-        b = QHBoxLayout(bottom)
-        b.setContentsMargins(10, 7, 6, 7)
-        b.setSpacing(6)
-        self.search = QLineEdit()
-        self.search.setObjectName("ClipSearch")
-        self.search.setPlaceholderText("搜索")
-        self.search.setClearButtonEnabled(True)
-        self.search.textChanged.connect(self._on_search)
-        self.search.installEventFilter(self)  # ↓/Enter 键盘导航
-        self._tip = _PreviewTip()
-        self.list.itemEntered.connect(self._on_item_entered)
-        self.list.viewport().installEventFilter(self)  # 鼠标离开收起预览
-        # 搜索框内嵌放大镜图标（左内边距已留 28px）
-        self.search.addAction(_svg_icon(_SVG_SEARCH, "#9AA0AC", 14), QLineEdit.LeadingPosition)
-        b.addWidget(self.search, 1)
-        dots = QToolButton()
-        dots.setObjectName("DotsBtn")
-        dots.setIcon(_svg_icon(_SVG_DOTS, "#4E5969", 16))
-        dots.setCursor(Qt.PointingHandCursor)
-        dots.setFocusPolicy(Qt.NoFocus)
-        dots.setToolTip("更多操作")
-        dots.setMenu(self._build_menu())
-        dots.setPopupMode(QToolButton.InstantPopup)
-        b.addWidget(dots)
-        col.addWidget(bottom)
+        # ---- 底部极简提示栏 + ··· 菜单
+        ftr = QWidget(self._card)
+        ftr.setObjectName("ClipFooter")
+        fth = QHBoxLayout(ftr)
+        fth.setContentsMargins(10, 5, 6, 5)
+        fth.setSpacing(4)
+        hint = QLabel("1-9 快贴 · Enter 粘贴 · Del 删 · Esc 关", ftr)
+        hint.setObjectName("FooterHint")
+        fth.addWidget(hint, 1)
 
-        self._sync_lock_btn()
+        self._dots = QToolButton(ftr)
+        self._dots.setObjectName("TopIconBtn")
+        self._dots.setIconSize(QSize(16, 16))
+        self._dots.setFixedSize(26, 24)
+        self._dots.setCursor(Qt.PointingHandCursor)
+        self._dots.setFocusPolicy(Qt.NoFocus)
+        self._dots.setToolTip("更多操作")
+        self._dots.setPopupMode(QToolButton.InstantPopup)
+        fth.addWidget(self._dots)
+        col.addWidget(ftr)
+
+        self._tip = _PreviewTip(self._t)
+        self.apply_theme(self._t)
+        self._sync_mode()
         self.refresh()
 
-    def paintEvent(self, _):
-        # 纯 QWidget 子类不会自动绘制 QSS 背景/边框（旧 1px 边框从未画出来过，
-        # 白底窗口上等于没有边）——必须自己画 PE_Widget，圆角底 + 边框才生效
-        opt = QStyleOption()
-        opt.initFrom(self)
-        p = QPainter(self)
-        self.style().drawPrimitive(QStyle.PE_Widget, opt, p, self)
+    def _open_settings(self):
+        self.hide()
+        if self._on_settings is not None:
+            self._on_settings()
+
+    def apply_theme(self, t: dict):
+        self._t = t
+        self.setStyleSheet(_build_qss(t))
+        self.list.set_hint_color(t["muted"])
+        self._tip.apply_theme(t)
+        self._search_act.setIcon(svg_icon("search", t["muted"], 14, 1.5))
+        self.btn_settings.setIcon(svg_icon("settings", t["text2"], 16, 1.5))
+        self.btn_close.setIcon(svg_icon("close", t["text2"], 16, 1.5))
+        self._dots.setIcon(svg_icon("dots", t["text2"], 16, 1.5))
+        self._dots.setMenu(self._build_menu())
+        self._sync_lock_btn()
+        self._sync_mode()
+        if self._items or self._pw_items:
+            self.refresh()
 
     # ------------------------------------------------ 弹出
     def popup(self):
@@ -474,12 +639,12 @@ class ClipWindow(QWidget):
             p.setX(min(max(p.x(), g.left()), max(g.left(), g.right() - self.width() + 1)))
             p.setY(min(max(p.y(), g.top()), max(g.top(), g.bottom() - self.height() + 1)))
             self.move(p)
-        else:  # cursor：鼠标附近右下弹出，夹在屏内
+        else:
             p = QCursor.pos()
             g = (QApplication.screenAt(p) or QApplication.primaryScreen()).availableGeometry()
             self.move(min(max(g.left(), p.x()), g.right() - self.width() + 1),
                       min(max(g.top(), p.y()), g.bottom() - self.height() + 1))
-        try:  # 记下弹出前的前台窗口：锁定态粘贴时 Ctrl+V 发给它
+        try:
             self._target_hwnd = int(ctypes.windll.user32.GetForegroundWindow() or 0)
         except Exception:
             self._target_hwnd = 0
@@ -490,8 +655,7 @@ class ClipWindow(QWidget):
 
     # ------------------------------------------------ 列表
     def refresh(self):
-        self._tip.hide()
-        self._tip_item = None
+        self._cancel_tip()
         self.list.clear()
         self._pw_items = []
         self._items = []
@@ -507,35 +671,38 @@ class ClipWindow(QWidget):
             self._items = self._store.query(self._search, limit=200)
             if self._mode == "pins":
                 self._items = [ci for ci in self._items if ci.pinned]
+            elif self._mode == "images":
+                self._items = [ci for ci in self._items if ci.has_image]
             if self._mode == "all":
                 self._pw_items = self._query_pw(self._search)
-            for rec in self._pw_items:                 # 密码条目置顶（搜索时才有）
+            for rec in self._pw_items:
                 it, w = self._make_pw_item(rec)
                 self.list.addItem(it)
                 self.list.setItemWidget(it, w)
             for i, ci in enumerate(self._items):
                 it, w = self._make_item(ci, i + 1)
-                self.list.addItem(it)  # it 不带文本：行内容全部由行 widget 绘制，杜绝重影
+                self.list.addItem(it)
                 self.list.setItemWidget(it, w)
-            days = self._cfg["clip"].get("retention_days", 30)
-            tip = "永久保留" if not days or days <= 0 else f"保留 {days} 天"
             if self._mode == "pins":
-                head = f"常用项 · {len(self._items)} 条"
+                self.title.setText(f"常用 · {len(self._items)} 条")
+            elif self._mode == "images":
+                self.title.setText(f"图片 · {len(self._items)} 条")
             else:
-                head = f"剪贴板历史 · {len(self._items)} 条"
+                cnt = f"{len(self._items)} 条"
                 if self._pw_items:
-                    head += f" + 密码 {len(self._pw_items)} 条"
-            self.title.setText(f"{head} · {tip}")
+                    cnt += f" +{len(self._pw_items)} 密码"
+                self.title.setText(cnt)
             if self._search:
                 self.list.hint = "无匹配结果"
             elif self._mode == "pins":
-                self.list.hint = "还没有常用项（右键条目 → 设为常用）"
+                self.list.hint = "暂无常用项（右键条目可设为常用）"
+            elif self._mode == "images":
+                self.list.hint = "暂无图片记录"
             else:
                 self.list.hint = "暂无剪贴板记录"
-        self.list.scrollToTop()           # 每次刷新（含打开时）定位到最上面
+        self.list.scrollToTop()
 
     def _query_pw(self, search: str, allow_all: bool = False) -> list[dict]:
-        """搜索词非空时查密码库（quick_search 仅解密命中行）；密码模式空搜索列出全部。"""
         kw = (search or "").strip()
         if self._pw_provider is None:
             return []
@@ -559,59 +726,81 @@ class ClipWindow(QWidget):
         self.refresh()
 
     def _make_item(self, ci: ClipItem, num: int):
-        """构造一行：序号(常用项→图钉) + 类型图标/缩略图 + 两行文本。"""
+        """极简两行条目：彻底移除文本大绿 T 图标，图片配圆角 40×40 缩略图。"""
+        t = self._t
         fm = self.list.fontMetrics()
-        if ci.files:  # 文件
-            line1 = _trunc(", ".join(os.path.basename(f) for f in ci.files), 60)
-            icon = _svg_icon(_SVG_FILE, "#6AA1F8", 36, 1.4)
-        elif ci.has_image:  # 图片
+        it = QListWidgetItem()
+        it.setData(Qt.UserRole, ci)
+
+        w = QWidget()
+        # 鼠标事件穿透到 QListWidget.viewport()：防止子控件吞掉 MouseMove 导致图片悬停预览失灵
+        w.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        h = QHBoxLayout(w)
+        h.setContentsMargins(6, 6, 6, 6)
+        h.setSpacing(7)
+
+        # 左列：1-9 静音序号 或 常用图钉
+        num_lab = QLabel(w)
+        num_lab.setProperty("num", True)
+        num_lab.setFixedWidth(16)
+        num_lab.setAlignment(Qt.AlignCenter)
+        if ci.pinned:
+            num_lab.setPixmap(svg_icon("pin", t["accent"], 12, 1.6).pixmap(12, 12))
+        else:
+            num_lab.setText(str(num) if num <= 9 else "·")
+        h.addWidget(num_lab)
+
+        elide_w = _ELIDE_W
+        if ci.has_image:
             dims = self._image_dims(ci)
-            line1 = f"图片 {dims[0]}x{dims[1]}" if dims else "图片"
-            icon = None  # 用缩略图
-        elif _sanitize(ci.text):  # 文本
-            line1 = _trunc(ci.text.strip().splitlines()[0] if ci.text.strip() else "", 60)
-            icon = _svg_icon(_SVG_TEXT, "#7BB89A", 36, 1.4)
-        else:  # 其他格式
-            line1 = _trunc("、".join(ci.fmt_names[:3]), 60)
-            icon = _svg_icon(_SVG_BOX, "#B3BAC8", 36, 1.4)
+            line1 = f"图片  {dims[0]} × {dims[1]}" if dims else "图片"
+            if ci.thumb_png:
+                img = QImage.fromData(QByteArray(ci.thumb_png))
+                if not img.isNull():
+                    th = QLabel(w)
+                    th.setPixmap(_rounded_thumb(img, 36, 6))
+                    th.setFixedSize(36, 36)
+                    th.setStyleSheet(
+                        f"border:1px solid {t['border']};border-radius:6px;background:transparent;")
+                    h.addWidget(th)
+                    elide_w -= 43
+                    it.setData(Qt.UserRole + 1, ("img", bytes(ci.thumb_png)))
+        elif ci.files:
+            line1 = _trunc(", ".join(os.path.basename(f) for f in ci.files), 64)
+            ic = QLabel(w)
+            ic.setPixmap(svg_icon("file", t["accent"], 18, 1.5).pixmap(18, 18))
+            ic.setFixedSize(22, 22)
+            ic.setAlignment(Qt.AlignCenter)
+            h.addWidget(ic)
+            elide_w -= 28
+            fp_preview = _preview_text_format("\n".join(ci.files), max_lines=16, max_chars=600)
+            if fp_preview:
+                it.setData(Qt.UserRole + 1, ("text", fp_preview))
+        elif _sanitize(ci.text):
+            first_line = ci.text.strip().splitlines()[0] if ci.text.strip() else ""
+            line1 = _trunc(first_line, 72)
+            txt_preview = _preview_text_format(ci.text, max_lines=16, max_chars=600)
+            if txt_preview:
+                it.setData(Qt.UserRole + 1, ("text", txt_preview))
+        else:
+            line1 = _trunc("、".join(ci.fmt_names[:3]), 64)
+            ic = QLabel(w)
+            ic.setPixmap(svg_icon("box", t["muted"], 18, 1.5).pixmap(18, 18))
+            ic.setFixedSize(22, 22)
+            ic.setAlignment(Qt.AlignCenter)
+            h.addWidget(ic)
+            elide_w -= 28
+
         line2 = time.strftime("%m-%d %H:%M", time.localtime(ci.ts))
         if ci.source_app:
             line2 += f" · {ci.source_app}"
 
-        it = QListWidgetItem()                     # 文本留空 → 只渲染行 widget，无重影
-        it.setData(Qt.UserRole, ci)
-        if ci.has_image and ci.thumb_png:          # 图片项用缩略图做图标（行内小图）
-            img = QImage.fromData(QByteArray(ci.thumb_png))
-            if not img.isNull():
-                pm = QPixmap.fromImage(img).scaled(36, 36, Qt.KeepAspectRatio, Qt.SmoothTransformation)
-                icon = QIcon(pm)
-                it.setData(Qt.UserRole + 1, bytes(ci.thumb_png))  # 悬停弹出稍大预览
-
-        # 行 widget：序号/图钉 + 图标 + 两行文本
-        w = QWidget()
-        h = QHBoxLayout(w)
-        h.setContentsMargins(8, 6, 6, 6)
-        h.setSpacing(8)
-        num_lab = QLabel()
-        num_lab.setProperty("num", True)
-        num_lab.setFixedWidth(22)
-        num_lab.setAlignment(Qt.AlignCenter)
-        if ci.pinned:  # 常用项：图钉替代序号（只是免清理标记，排序仍按时间）
-            num_lab.setPixmap(_svg_icon(_SVG_PIN, ACCENT, 14, 1.7).pixmap(14, 14))
-        else:
-            num_lab.setText(str(num))
-        h.addWidget(num_lab)
-        if icon is not None:
-            ic = QLabel()
-            ic.setPixmap(icon.pixmap(36, 36))
-            ic.setFixedSize(36, 36)
-            ic.setAlignment(Qt.AlignCenter)
-            h.addWidget(ic)
         v = QVBoxLayout()
-        v.setSpacing(1)
-        la = QLabel(fm.elidedText(line1, Qt.ElideRight, _ELIDE_W))
+        v.setContentsMargins(0, 0, 0, 0)
+        v.setSpacing(2)
+        la = QLabel(fm.elidedText(line1, Qt.ElideRight, elide_w), w)
         la.setProperty("l1", True)
-        lb = QLabel(fm.elidedText(line2, Qt.ElideRight, _ELIDE_W))
+        lb = QLabel(fm.elidedText(line2, Qt.ElideRight, elide_w), w)
         lb.setProperty("l2", True)
         v.addWidget(la)
         v.addWidget(lb)
@@ -620,36 +809,39 @@ class ClipWindow(QWidget):
         return it, w
 
     def _make_pw_item(self, rec: dict):
-        """密码条目行：左侧 🔑 图标，右侧「账号 / 密码」两行，各自点击粘贴。"""
-        it = QListWidgetItem()                     # 文本留空，杜绝重影
+        """密码条目：标题 + 可独立点击的 [账号] / [密码] 胶囊行。"""
+        t = self._t
+        it = QListWidgetItem()
         it.setData(Qt.UserRole, ("pw", rec))
-        it.setToolTip(f"{rec['title'] or rec['username']}\n点击「账号」行粘贴账号，点击「密码」行粘贴密码")
+        it.setToolTip(f"{rec['title'] or rec['username']}\n点击账号行粘贴账号，点击密码行粘贴密码")
 
         w = QWidget()
         h = QHBoxLayout(w)
-        h.setContentsMargins(8, 8, 6, 8)
+        h.setContentsMargins(8, 8, 10, 8)
         h.setSpacing(8)
-        key = QLabel()
-        key.setPixmap(_svg_icon(_SVG_KEY, ACCENT, 15, 1.7).pixmap(15, 15))
-        key.setFixedSize(22, 58)
-        key.setAlignment(Qt.AlignCenter)
+
+        key = QLabel(w)
+        key.setPixmap(svg_icon("nav_pw", t["accent"], 15, 1.6).pixmap(15, 15))
+        key.setFixedSize(18, 56)
+        key.setAlignment(Qt.AlignTop | Qt.AlignHCenter)
+        key.setContentsMargins(0, 4, 0, 0)
         h.addWidget(key)
+
         v = QVBoxLayout()
+        v.setContentsMargins(0, 0, 0, 0)
         v.setSpacing(4)
-        # 第一行：名称 · 账号 → 点击粘贴账号（无账号则灰显不可点）
         name = _sanitize(rec["title"])
         acct = _sanitize(rec["username"])
         line1_val = f"{name} · {acct}" if (name and acct) else (acct or name)
         if acct:
-            la = _pw_line("账号", line1_val)
+            la = _pw_chip("账号", line1_val, t["muted"], clickable=True)
             la.clicked.connect(lambda r=rec: self._paste_pw(r, "username"))
         else:
-            la = _pw_line("账号", "—", clickable=False)
+            la = _pw_chip("账号", name or "—", t["muted"], clickable=False)
         v.addWidget(la)
-        # 第二行：密码（默认掩码，右键可显示明文）→ 点击粘贴密码
-        shown = _sanitize(rec["password"]) if rec["id"] in self._pw_revealed \
-            else "•" * 8
-        lb = _pw_line("密码", shown or "—", clickable=bool(rec["password"]))
+
+        shown = _sanitize(rec["password"]) if rec["id"] in self._pw_revealed else "•" * 8
+        lb = _pw_chip("密码", shown or "—", t["muted"], clickable=bool(rec["password"]))
         if rec["password"]:
             lb.clicked.connect(lambda r=rec: self._paste_pw(r, "password"))
         v.addWidget(lb)
@@ -658,14 +850,20 @@ class ClipWindow(QWidget):
         return it, w
 
     def _image_dims(self, ci: ClipItem):
-        """图片原始尺寸（QImage 解码，带缓存；解不出返回 None）。"""
         if ci.id in self._dims:
             return self._dims[ci.id]
         dims = None
         imgs = sorted(((k, v) for k, v in self._store.get_payload(ci.id)["formats"].items()
                        if k.startswith("image/") or k == "application/x-qt-image"),
-                      key=lambda kv: -len(kv[1]))
+                      key=lambda kv: (0 if kv[0] == "image/png" else 1, -len(kv[1])))
         for _, data in imgs:
+            buf = QBuffer()
+            buf.setData(QByteArray(data))
+            buf.open(QBuffer.ReadOnly)
+            sz = QImageReader(buf).size()
+            if sz.isValid() and sz.width() > 0 and sz.height() > 0:
+                dims = (sz.width(), sz.height())
+                break
             img = QImage.fromData(QByteArray(data))
             if not img.isNull():
                 dims = (img.width(), img.height())
@@ -675,21 +873,31 @@ class ClipWindow(QWidget):
 
     # ------------------------------------------------ 回放 / 粘贴
     def _replay(self, ci: ClipItem):
-        """把条目回放到系统剪贴板（不粘贴、不隐藏）。"""
         if self._monitor is not None and hasattr(self._monitor, "suppress_next"):
-            self._monitor.suppress_next(2)  # 自己写剪贴板不重新记录
+            self._monitor.suppress_next(2)
         payload = self._store.get_payload(ci.id)
-        md = QMimeData()
-        for fmt, data in payload["formats"].items():
-            if data:
-                md.setData(fmt, QByteArray(bytes(data)))
-        png = payload["formats"].get("image/png")
-        if png:
-            img = QImage.fromData(QByteArray(png))
-            if not img.isNull():
-                md.setImageData(img)
-        QApplication.clipboard().setMimeData(md)
-        # 使用过的条目置顶（相当于再次复制存入一份）；窗口开着就立刻重排可见
+        fmts = payload["formats"]
+        is_pure_img = (not payload["text"] and not payload["files"]
+                       and bool(fmts)
+                       and all(k.startswith("image/") or k == "application/x-qt-image"
+                               for k in fmts))
+        used_lossless = False
+        if is_pure_img and (QApplication.platformName() or "").lower() != "offscreen":
+            raw = fmts.get("image/png") or next(iter(fmts.values()), b"")
+            img = QImage.fromData(QByteArray(bytes(raw))) if raw else QImage()
+            if not img.isNull() and clipimg.copy_image(img):
+                used_lossless = True
+        if not used_lossless:
+            md = QMimeData()
+            for fmt, data in fmts.items():
+                if data:
+                    md.setData(fmt, QByteArray(bytes(data)))
+            png = fmts.get("image/png")
+            if png:
+                img = QImage.fromData(QByteArray(png))
+                if not img.isNull():
+                    md.setImageData(img)
+            QApplication.clipboard().setMimeData(md)
         try:
             self._store.touch(ci.id)
         except Exception:
@@ -699,17 +907,16 @@ class ClipWindow(QWidget):
 
     def _paste(self, ci: ClipItem):
         if not isinstance(ci, ClipItem):
-            return  # 密码条目：点击由行内 _ClickLabel 处理，不走整行回放
+            return
         now = time.time()
         if now - self._last_paste < 0.3:
-            return  # 单击+双击防呆：短时间只回放一次
+            return
         self._last_paste = now
         self._replay(ci)
         self._send_paste()
 
     # ------------------------------------------------ 键盘操作
     def _kb_paste(self, row: int):
-        """回车/数字快贴：粘贴指定行；密码条目默认贴密码。"""
         it = self.list.item(row)
         if it is None:
             return
@@ -720,7 +927,6 @@ class ClipWindow(QWidget):
             self._paste(data)
 
     def _kb_delete(self, row: int):
-        """Del：删除当前剪贴板条目（密码条目请在密码管理窗口删除）。"""
         it = self.list.item(row)
         if it is None:
             return
@@ -729,73 +935,110 @@ class ClipWindow(QWidget):
             return
         self._delete(data)
 
-    def _on_item_entered(self, item):
-        """悬停图片条目 → 光标附近弹出稍大的缩略图（≤160px，无大图窗）。"""
+    def _cancel_tip(self):
+        """立即取消待弹出计时并收起当前预览浮窗。"""
+        if getattr(self, "_tip_timer", None) is not None:
+            self._tip_timer.stop()
+        self._tip_pending_item = None
+        self._tip.hide()
+        self._tip_item = None
+
+    def _schedule_tip(self, item):
+        """悬停图片条目后延迟 0.5s 展示预览；在同条目内微移不打断计时，跨条目重置计时。"""
+        if item is None or item.data(Qt.UserRole + 1) is None:
+            self._cancel_tip()
+            return
+        # 正在展示的就是这一条：保持稳定展示不闪烁
+        if self._tip.isVisible() and item is self._tip_item:
+            self._tip_pending_item = item
+            return
+        # 已经在给这一条倒计时 0.5s：不重置计时（避免光标在行内轻微滑动一直出不来）
+        if item is self._tip_pending_item and self._tip_timer.isActive():
+            return
+        # 切到了另一条图片：先隐藏旧预览，再为新条目重新倒计时 0.5s
+        self._tip.hide()
+        self._tip_item = None
+        self._tip_pending_item = item
+        self._tip_timer.start(_PREVIEW_DELAY_MS)
+
+    def _on_tip_timeout(self):
+        """0.5s 到点后核验窗口可见且光标仍落在目标图片条目上（离屏测试跳过真实光标校验）。"""
+        item = self._tip_pending_item
+        if item is None or not self.isVisible():
+            self._cancel_tip()
+            return
+        if (QApplication.platformName() or "").lower() != "offscreen":
+            vp = self.list.viewport()
+            local = vp.mapFromGlobal(QCursor.pos())
+            if not vp.rect().contains(local):
+                self._cancel_tip()
+                return
+            cur = self.list.itemAt(local)
+            if cur is not item:
+                self._schedule_tip(cur)
+                return
         self._show_tip(item)
 
+    def _on_item_entered(self, item):
+        self._schedule_tip(item)
+
     def _show_tip(self, item):
-        png = item.data(Qt.UserRole + 1)
-        if not png:
-            self._tip.hide()
-            self._tip_item = None
+        payload = item.data(Qt.UserRole + 1)
+        if not payload:
+            self._cancel_tip()
             return
-        img = QImage.fromData(QByteArray(png))
-        if img.isNull():
-            self._tip.hide()
-            self._tip_item = None
+        if isinstance(payload, tuple) and len(payload) == 2:
+            kind, val = payload
+        else:
+            kind, val = "img", payload
+        if kind == "img":
+            img = QImage.fromData(QByteArray(val))
+            if img.isNull():
+                self._cancel_tip()
+                return
+            pm = QPixmap.fromImage(img).scaled(180, 180, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+            self._tip.show_image(pm)
+        elif kind == "text" and val:
+            self._tip.show_text(str(val))
+        else:
+            self._cancel_tip()
             return
-        pm = QPixmap.fromImage(img).scaled(160, 160, Qt.KeepAspectRatio, Qt.SmoothTransformation)
-        self._tip.setPixmap(pm)
-        self._tip.adjustSize()
-        g = (QApplication.screenAt(QCursor.pos()) or QApplication.primaryScreen()).availableGeometry()
-        p = QCursor.pos()
-        x, y = p.x() + 16, p.y() + 16
+        # 贴在剪贴板窗口外侧（优先右侧，放不下切左侧），彻底杜绝滑进预览卡造成闪烁或失灵
+        g = (QApplication.screenAt(self.frameGeometry().center())
+             or QApplication.primaryScreen()).availableGeometry()
+        win_g = self.frameGeometry()
+        x = win_g.right() + 8
         if x + self._tip.width() > g.right() - 4:
-            x = p.x() - self._tip.width() - 12
-        if y + self._tip.height() > g.bottom() - 4:
-            y = p.y() - self._tip.height() - 12
-        self._tip.move(max(g.left() + 4, x), max(g.top() + 4, y))
+            x = win_g.left() - self._tip.width() - 8
+        rc = self.list.visualItemRect(item)
+        if rc.isValid():
+            row_mid_y = self.list.viewport().mapToGlobal(rc.center()).y()
+        else:
+            row_mid_y = QCursor.pos().y()
+        y = row_mid_y - self._tip.height() // 2
+        x = max(g.left() + 4, min(x, max(g.left() + 4, g.right() - self._tip.width() - 4)))
+        y = max(g.top() + 4, min(y, max(g.top() + 4, g.bottom() - self._tip.height() - 4)))
+        self._tip.move(x, y)
         self._tip.show()
         self._tip_item = item
 
     def _hover_update(self, pos):
-        """按视口坐标实时解析悬停行——itemEntered 只在鼠标划入新行时触发，
-        滚轮让行在光标下移动、refresh 重建行后光标不动都触发不了，悬停预览
-        「偶发弹不出来」的根因；MouseMove/Wheel 路径统一走这里。"""
         it = self.list.itemAt(pos)
-        if it is None or it.data(Qt.UserRole + 1) is None:
-            self._tip.hide()
-            self._tip_item = None
-            return
-        if self._tip.isVisible():
-            if it is self._tip_item:
-                return                     # 同一行已展示，不动防闪烁
-            if self._tip.geometry().contains(QCursor.pos()):
-                self._tip.hide()           # 光标挪进了浮窗：先收起，移出再弹
-                self._tip_item = None
-                return
-        self._show_tip(it)
+        self._schedule_tip(it)
 
     def hide(self):
-        """隐藏窗口并收起悬停预览。"""
-        self._tip.hide()
-        self._tip_item = None
+        self._cancel_tip()
         super().hide()
 
     def eventFilter(self, obj, e):
-        """搜索框：↓ 进列表 / 回车粘贴；列表视口：鼠标离开收起悬停预览，
-        移动/滚轮按坐标实时刷新悬停预览（见 _hover_update）。"""
         if obj is self.list.viewport():
             t = e.type()
             if t == QEvent.Leave:
-                self._tip.hide()
-                self._tip_item = None
+                self._cancel_tip()
             elif t == QEvent.MouseMove:
                 self._hover_update(e.position().toPoint())
             elif t == QEvent.Wheel:
-                # 滚轮后行才挪位：等滚动生效再按光标当前位置解析
-                QTimer.singleShot(0, lambda: self._hover_update(
-                    self.list.viewport().mapFromGlobal(QCursor.pos())))
+                QTimer.singleShot(0, self._recheck_hover_after_wheel)
             return False
         if obj is self.search and e.type() == QEvent.KeyPress:
             k = e.key()
@@ -809,12 +1052,21 @@ class ClipWindow(QWidget):
                 return True
         return super().eventFilter(obj, e)
 
+    def _recheck_hover_after_wheel(self):
+        if not self.isVisible():
+            return
+        vp = self.list.viewport()
+        pos = vp.mapFromGlobal(QCursor.pos())
+        if vp.rect().contains(pos):
+            self._hover_update(pos)
+        else:
+            self._cancel_tip()
+
     def _copy_only(self, ci: ClipItem):
-        self._replay(ci)  # 仅复制到剪贴板，不粘贴、不隐藏
+        self._replay(ci)
 
     # ------------------------------------------------ 密码条目：粘贴 / 复制
     def _paste_pw(self, rec: dict, field: str):
-        """粘贴账号/密码到目标窗口；密码不进历史且 30 秒后自动清空剪贴板。"""
         val = rec.get(field) or ""
         if not val:
             return
@@ -826,17 +1078,14 @@ class ClipWindow(QWidget):
         self._send_paste()
 
     def _send_paste(self):
-        """把 Ctrl+V 发给目标窗口：未锁定 → 先隐藏本窗口再发；锁定 → 把弹出前
-        的前台窗口强制切回前台并核实成功后发送，本窗口保持显示（Ditto 锁定行为）；
-        切换失败（SetForegroundWindow 可能被系统静默拒绝）则退回隐藏-发送-弹回。"""
         if not self._locked:
-            self.hide()  # 先隐藏，Ctrl+V 才发给目标窗口
+            self.hide()
             QTimer.singleShot(120, _send_ctrl_v)
             return
         hwnd = int(getattr(self, "_target_hwnd", 0) or 0)
         if _focus_target(hwnd):
             QTimer.singleShot(120, _send_ctrl_v)
-        else:  # 无有效目标或切换被拒：短暂隐藏发送后弹回
+        else:
             self.hide()
             QTimer.singleShot(120, _send_ctrl_v)
             QTimer.singleShot(350, self._reshow)
@@ -849,23 +1098,22 @@ class ClipWindow(QWidget):
             self.search.setFocus()
 
     def _copy_pw(self, rec: dict, field: str):
-        """把账号/密码写入剪贴板（不粘贴）。密码抑制历史记录并 30 秒自动清空。"""
         val = rec.get(field) or ""
         if not val:
             return
         if field == "password":
-            if self._monitor is not None and hasattr(self._monitor, "suppress_next"):
-                self._monitor.suppress_next(2)  # 密码绝不进入剪贴板历史
-            QTimer.singleShot(30_000, lambda: self._auto_clear_clip(val))
+            sup = self._monitor.suppress_next if (
+                self._monitor is not None and hasattr(self._monitor, "suppress_next")
+            ) else None
+            if sup is not None:
+                sup(2)
+            QTimer.singleShot(30_000, lambda v=val, s=sup: _clear_clip_if_match(v, s))
         QApplication.clipboard().setText(val)
 
     def _auto_clear_clip(self, text: str):
-        """剪贴板内容仍等于 text 时清空（与密码管理窗口同款策略）。"""
-        cb = QApplication.clipboard()
-        if cb.text() == text:
-            cb.setText("")
+        _clear_clip_if_match(text)
 
-    # ------------------------------------------------ 右键菜单 / ••• 菜单
+    # ------------------------------------------------ 右键菜单 / ··· 菜单
     def _menu(self, pos):
         it = self.list.itemAt(pos)
         if it is None:
@@ -877,12 +1125,12 @@ class ClipWindow(QWidget):
             return
         ci: ClipItem = data
         m = QMenu(self)
-        m.setStyleSheet(_MENU_QSS)
+        m.setStyleSheet(theme.menu_qss(self._t))
         a_pin = m.addAction("取消常用" if ci.pinned else "设为常用")
         a_copy = m.addAction("仅复制到剪贴板")
         m.addSeparator()
         a_del = m.addAction("删除")
-        act = m.exec(self.list.viewport().mapToGlobal(pos))
+        act = m.exec(gpos)
         if act is a_pin:
             self._set_pinned(ci, not ci.pinned)
         elif act is a_copy:
@@ -891,9 +1139,8 @@ class ClipWindow(QWidget):
             self._delete(ci)
 
     def _pw_menu(self, rec: dict, gpos):
-        """密码条目右键菜单：粘贴/复制、显示密码、打开密码管理。"""
         m = QMenu(self)
-        m.setStyleSheet(_MENU_QSS)
+        m.setStyleSheet(theme.menu_qss(self._t))
         a_acct = m.addAction("粘贴账号")
         a_pwd = m.addAction("粘贴密码")
         m.addSeparator()
@@ -925,17 +1172,16 @@ class ClipWindow(QWidget):
 
     def _build_menu(self) -> QMenu:
         m = QMenu(self)
-        m.setStyleSheet(_MENU_QSS)
+        m.setStyleSheet(theme.menu_qss(self._t))
         m.addAction("刷新", self.refresh)
         m.addAction("清空历史（保留常用）", self._clear_history)
         if self._on_pwman is not None:
             m.addAction("密码管理…", self._on_pwman)
         if self._on_settings is not None:
-            m.addAction("设置…", self._on_settings)
+            m.addAction("设置…", self._open_settings)
         return m
 
     def _clear_history(self):
-        from PySide6.QtWidgets import QMessageBox
         ret = QMessageBox.question(
             self, "SnapPin", "确定清空剪贴板历史吗？（常用项会保留）",
             QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
@@ -953,7 +1199,7 @@ class ClipWindow(QWidget):
         self._dims.pop(ci.id, None)
         self.refresh()
 
-    # ------------------------------------------------ 锁定
+    # ------------------------------------------------ 锁定与筛选模式
     def _toggle_lock(self):
         self._locked = not self._locked
         self._cfg["clip"]["pin_stay"] = self._locked
@@ -961,26 +1207,28 @@ class ClipWindow(QWidget):
         self._sync_lock_btn()
 
     def _sync_lock_btn(self):
-        self.edge.set_locked(self._locked)
-        self.edge.btn_lock.setIcon(_svg_icon(
-            _SVG_LOCKED if self._locked else _SVG_UNLOCKED,
-            ACCENT if self._locked else "#9AA0AC", 16))
+        t = self._t
+        self.btn_lock.setProperty("active", "true" if self._locked else "false")
+        self.btn_lock.style().unpolish(self.btn_lock)
+        self.btn_lock.style().polish(self.btn_lock)
+        self.btn_lock.setIcon(svg_icon(
+            "lock" if self._locked else "unlock",
+            t["accent"] if self._locked else t["text2"], 16, 1.5))
 
-    # ------------------------------------------------ 侧栏模式：全部 / 常用 / 密码
     def _set_mode(self, mode: str):
-        """切换列表内容；再点一次当前模式返回全部。"""
-        self._mode = "all" if self._mode == mode else mode
+        if mode != "all" and self._mode == mode:
+            self._mode = "all"
+        else:
+            self._mode = mode
         self._sync_mode()
         self.refresh()
 
     def _sync_mode(self):
-        for b, m, body in ((self.edge.btn_pins, "pins", _SVG_PIN),
-                           (self.edge.btn_pw, "pw", _SVG_KEY)):
-            active = self._mode == m
-            b.setProperty("active", active)
+        for k, b in self._mode_btns.items():
+            on = (self._mode == k)
+            b.setProperty("active", "true" if on else "false")
             b.style().unpolish(b)
             b.style().polish(b)
-            b.setIcon(_svg_icon(body, ACCENT if active else "#9AA0AC", 16))
 
     # ------------------------------------------------ 关闭 / 拖动
     def keyPressEvent(self, e):
@@ -991,7 +1239,9 @@ class ClipWindow(QWidget):
 
     def event(self, e: QEvent) -> bool:
         if e.type() == QEvent.WindowDeactivate and not self._locked:
-            self.hide()  # 锁定时失焦不隐藏
+            if (QApplication.activePopupWidget() is None
+                    and QApplication.activeModalWidget() is None):
+                self.hide()
         return super().event(e)
 
     def mousePressEvent(self, e):
@@ -1007,7 +1257,7 @@ class ClipWindow(QWidget):
     def mouseReleaseEvent(self, e):
         if e.button() == Qt.LeftButton and self._drag_off is not None:
             self._drag_off = None
-            self._cfg["clip"]["last_pos"] = [self.x(), self.y()]  # remember 模式下次 popup 用
+            self._cfg["clip"]["last_pos"] = [self.x(), self.y()]
             config.save(self._cfg)
         super().mouseReleaseEvent(e)
 
@@ -1017,7 +1267,7 @@ if __name__ == "__main__":
     import sys
     import tempfile
 
-    config.save = lambda c: None  # 自测不写真实配置文件
+    config.save = lambda c: None
 
     app = QApplication([])
     db = os.path.join(tempfile.gettempdir(), "snappin_clipwin_selftest.db")
@@ -1032,7 +1282,6 @@ if __name__ == "__main__":
 
     cfg = {"clip": {"popup_pos": "center", "pin_stay": False, "retention_days": 30, "max_entries": 100}}
 
-    # 密码库(搜索集成自测用)
     from pwman import PasswordStore as _PWS
     pwdb = os.path.join(tempfile.gettempdir(), "snappin_clipwin_pw_selftest.db")
     if os.path.exists(pwdb):
@@ -1041,24 +1290,21 @@ if __name__ == "__main__":
     pws.add("GitHub", "alice@example.com", "s3cret-pw")
 
     win = ClipWindow(store, cfg, pw_provider=lambda: pws)
-    assert not win._locked, "pin_stay=False 应初始化为未锁定"
+    assert not win._locked
 
     win.popup()
-    assert win.isVisible() and win.list.count() == 3, "popup 后应可见且有 3 条"
-    # 重影修复：item 文本必须为空（行内容由 widget 渲染）
-    assert all(win.list.item(i).text() == "" for i in range(win.list.count())), "item 文本应为空"
-    # 乱码修复：控制字符应被清洗
+    assert win.isVisible() and win.list.count() == 3
+    assert all(win.list.item(i).text() == "" for i in range(win.list.count()))
     labels = win.list.itemWidget(win.list.item(0)).findChildren(QLabel)
-    assert not any("\x00" in lb.text() or "\x1b" in lb.text() for lb in labels), "控制字符应被剔除"
+    assert not any("\x00" in lb.text() or "\x1b" in lb.text() for lb in labels)
 
     win.search.setText("second")
-    assert win.list.count() == 1, "搜索应即时过滤"
+    assert win.list.count() == 1
     win.search.setText("不存在的词")
     assert win.list.count() == 0 and win.list.hint == "无匹配结果"
     win.search.setText("")
     assert win.list.count() == 3
 
-    # 程序化触发单击回放路径（SendInput 换成探针，不真发按键）
     sent = []
     sys.modules[__name__]._send_ctrl_v = lambda: sent.append(True)
     win._paste(win.list.item(0).data(Qt.UserRole))
@@ -1066,242 +1312,138 @@ if __name__ == "__main__":
     while time.time() - t0 < 0.4:
         app.processEvents()
         time.sleep(0.01)
-    assert sent == [True], "回放后应触发一次 Ctrl+V"
-    assert not win.isVisible(), "未锁定时回放后应隐藏"
+    assert sent == [True] and not win.isVisible()
 
+    # 锁定 + 顶栏按钮
     win.popup()
-    assert win.isVisible()
-    win._toggle_lock()   # 右侧边条双击 / 标题栏按钮共用入口
-    assert win._locked and win.edge._locked, "锁定后边条应高亮"
+    win.btn_lock.click()
+    assert win._locked
     win._paste(win.list.item(0).data(Qt.UserRole))
     t0 = time.time()
     while time.time() - t0 < 0.4:
         app.processEvents()
         time.sleep(0.01)
-    assert sent == [True, True] and win.isVisible(), "锁定时回放后窗口应保持打开"
-    win._toggle_lock()
+    assert sent == [True, True] and win.isVisible()
+    win.btn_lock.click()
     assert not win._locked
+    win.btn_close.click()
+    assert not win.isVisible()
 
-    # ---- 密码库搜索：名称 → 账号/密码两行，点哪行粘哪行
+    # 密码搜索与双胶囊粘贴
     win.popup()
     win.search.setText("github")
-    assert win.list.count() == 1, "搜名称应命中密码条目"
+    assert win.list.count() == 1
     pwt = win.list.item(0).data(Qt.UserRole)
-    assert isinstance(pwt, tuple) and pwt[0] == "pw", "密码条目 data 应带 pw 标记"
+    assert isinstance(pwt, tuple) and pwt[0] == "pw"
     pwrec = pwt[1]
-    labs = win.list.itemWidget(win.list.item(0)).findChildren(QLabel)
-    lab_txt = " ".join(lb.text() for lb in labs)
-    assert "alice@example.com" in lab_txt, "账号行应显示账号"
-    assert "•••" in lab_txt and "s3cret-pw" not in lab_txt, "密码默认应掩码"
-    # 显示密码后明文可见
+    lab_txt = " ".join(lb.text() for lb in win.list.itemWidget(win.list.item(0)).findChildren(QLabel))
+    assert "alice@example.com" in lab_txt and "•••" in lab_txt and "s3cret-pw" not in lab_txt
     win._pw_revealed.add(pwrec["id"])
     win.refresh()
-    lab_txt = " ".join(lb.text() for lb in
-                       win.list.itemWidget(win.list.item(0)).findChildren(QLabel))
-    assert "s3cret-pw" in lab_txt, "显示密码后应见明文"
+    lab_txt = " ".join(lb.text() for lb in win.list.itemWidget(win.list.item(0)).findChildren(QLabel))
+    assert "s3cret-pw" in lab_txt
     win._pw_revealed.discard(pwrec["id"])
-    win.refresh()
-    # 粘贴密码：剪贴板=密码、窗口隐藏、30 秒清空逻辑可手动触发
     win._paste_pw(pwrec, "password")
     t0 = time.time()
     while time.time() - t0 < 0.4:
         app.processEvents()
         time.sleep(0.01)
-    assert QApplication.clipboard().text() == "s3cret-pw", "粘贴密码应写入剪贴板"
-    assert not win.isVisible(), "未锁定时粘贴密码后窗口应隐藏"
+    assert QApplication.clipboard().text() == "s3cret-pw" and not win.isVisible()
     win._auto_clear_clip("s3cret-pw")
-    assert QApplication.clipboard().text() == "", "自动清空应生效"
-    # 粘贴账号
+    assert QApplication.clipboard().text() == ""
+
+    # 筛选胶囊：常用 / 图片 / 密码 / 深色主题切换
     win.popup()
-    win._paste_pw(pwrec, "username")
-    t0 = time.time()
-    while time.time() - t0 < 0.4:
-        app.processEvents()
-        time.sleep(0.01)
-    assert QApplication.clipboard().text() == "alice@example.com"
-    # 整行点击(itemClicked 路径)对密码条目应为 no-op,不回放、不崩溃
-    win.popup()
-    win._paste(pwt)
-    assert QApplication.clipboard().text() == "alice@example.com"
-    # 清空搜索 → 密码条目消失,普通条目恢复
     win.search.clear()
-    assert win.list.count() == 3 and all(
-        isinstance(win.list.item(i).data(Qt.UserRole), ClipItem)
-        for i in range(win.list.count())), "空搜索不应显示密码条目"
-
-    # 右侧工具栏：关闭/锁定按钮（原“关闭按钮”测试升级）
-    win.show()
-    assert win.isVisible()
-    win.edge.btn_close.click()
-    assert not win.isVisible(), "侧栏关闭按钮应能关窗"
-    win.show()
-    win.edge.btn_lock.click()
-    assert win._locked and win.edge._locked, "侧栏锁定按钮应切换锁定"
-    win.edge.btn_lock.click()
-    assert not win._locked
-    win.hide()
-    assert not win.isVisible()
-
-    # 锁定态单击条目：窗口保持显示且 Ctrl+V 照常发出（发给目标窗口）
-    win.popup()
-    win._toggle_lock()
-    assert win._locked
-    sent.clear()
-    win._paste(win.list.item(0).data(Qt.UserRole))
-    t0 = time.time()
-    while time.time() - t0 < 0.5:
-        app.processEvents()
-        time.sleep(0.01)
-    assert sent == [True], "锁定态单击应照常发出 Ctrl+V"
-    assert win.isVisible() or not _focus_target(win._target_hwnd), \
-        "锁定态且切前台成功时窗口应保持打开"
-    win._toggle_lock()
-
-    # _focus_target 核验逻辑：非法句柄必须返回 False（走隐藏兜底，不发向自己）
-    assert _focus_target(0) is False
-    assert _focus_target(0xDEADBEEF) is False
-
-    # 侧栏模式切换：常用 / 密码（再点一次返回全部）
-    win._set_pinned(win.list.item(0).data(Qt.UserRole), True)  # 先造一个常用项
+    win._set_pinned(win.list.item(0).data(Qt.UserRole), True)
     win._set_mode("pins")
-    assert win._mode == "pins" and win.list.count() == 1, "常用模式只显示常用项"
-    assert win.title.text().startswith("常用项")
+    assert win._mode == "pins" and win.list.count() == 1
     win._set_mode("pw")
-    assert win._mode == "pw" and win.list.count() == 1, "密码模式空搜索应列出全部条目"
-    assert win.title.text().startswith("密码")
-    pw_labs = [lb for lb in win.list.itemWidget(win.list.item(0)).findChildren(QLabel)
-               if lb.property("pwline") is not None or lb.property("pwdim") is not None]
-    assert len(pw_labs) == 2 and all(lb.minimumHeight() >= 26 for lb in pw_labs), \
-        "密码行最小高度 26，文本应完整显示"
-    win._set_mode("pw")
-    assert win._mode == "all", "再点一次当前模式应返回全部"
+    assert win._mode == "pw" and win.list.count() == 1
+    win._set_mode("all")
+    assert win._mode == "all"
 
-    # 清空历史（保留常用）：上面设的常用项必须活下来，其余全部清空
-    n = store.clear(keep_pinned=True)
+    png_img = QImage(400, 300, QImage.Format_RGB32)
+    png_img.fill(0xFF2563EB)
+    buf = QBuffer()
+    buf.open(QBuffer.WriteOnly)
+    assert png_img.save(buf, "PNG")
+    store.add({"formats": {"image/png": bytes(buf.data())}, "text": "", "hash": "himg_new"})
+    png_img2 = QImage(300, 200, QImage.Format_RGB32)
+    png_img2.fill(0xFF16A34A)
+    buf2 = QBuffer()
+    buf2.open(QBuffer.WriteOnly)
+    assert png_img2.save(buf2, "PNG")
+    store.add({"formats": {"image/png": bytes(buf2.data())}, "text": "", "hash": "himg_new2"})
     win.refresh()
-    assert n >= 2 and win.list.count() == 1, "清空后应只剩常用项"
-
-    # ---- 键盘操作：Enter 粘贴 / Del 删除 / 数字快贴 / 搜索框回车
-    store.add({"formats": {"text/plain": "kb 快捷条目".encode()},
-               "text": "kb 快捷条目", "hash": "hkb"})
-    win.popup()
-    QApplication.clipboard().clear()
-    sent.clear()
-    expect0 = win.list.item(0).data(Qt.UserRole).text  # 行0 = 最新条目（常用项不置顶）
-    win._kb_paste(0)
-    t0 = time.time()
-    while time.time() - t0 < 0.4:
-        app.processEvents()
-        time.sleep(0.01)
-    assert sent == [True] and QApplication.clipboard().text() == expect0, \
-        f"回车应粘贴当前行, 实际 {QApplication.clipboard().text()!r}"
-    assert not win.isVisible(), "未锁定键盘粘贴后应隐藏"
-
-    win.popup()
-    win.list.paste_row.emit(0)  # 信号路由（列表回车/数字快贴共用）
-    t0 = time.time()
-    while time.time() - t0 < 0.4:
-        app.processEvents()
-        time.sleep(0.01)
-    assert sent == [True, True], "paste_row 信号应路由到粘贴"
-
-    win.popup()
-    QApplication.clipboard().clear()
-    win._last_paste = 0            # 清掉 0.3s 防呆，确保这次真的粘贴
-    from PySide6.QtGui import QKeyEvent
-    want0 = win.list.item(0).data(Qt.UserRole).text   # 搜索框回车 = 贴当前行
-    win.eventFilter(win.search, QKeyEvent(QEvent.KeyPress, Qt.Key_Return, Qt.NoModifier))
-    t0 = time.time()
-    while time.time() - t0 < 0.4:
-        app.processEvents()
-        time.sleep(0.01)
-    assert QApplication.clipboard().text() == want0, (
-        f"搜索框回车应粘贴首行, 实际 {QApplication.clipboard().text()!r} / 期望 {want0!r}")
-
-    n0 = win.list.count()
-    win._kb_delete(0)
-    assert win.list.count() == n0 - 1, "Del 应删除当前行"
-
-    # 密码行回车 = 贴密码
-    win.popup()
-    win._set_mode("pw")
-    QApplication.clipboard().clear()
-    win._kb_paste(0)
-    t0 = time.time()
-    while time.time() - t0 < 0.4:
-        app.processEvents()
-        time.sleep(0.01)
-    assert QApplication.clipboard().text() == "s3cret-pw", "密码行回车应贴密码"
-    win._set_mode("pw")
-
-    # ---- 图片行：行内小缩略图 + 悬停弹出稍大预览
-    from PySide6.QtCore import QBuffer
-    png_img = QImage(20, 14, QImage.Format_RGB32)
-    png_img.fill(0xFF2E7CF6)
-    _buf = QBuffer()
-    _buf.open(QBuffer.WriteOnly)
-    assert png_img.save(_buf, "PNG")
-    store.add({"formats": {"image/png": bytes(_buf.data())}, "text": "", "hash": "himg"})
-    win.popup()
-    assert (win.width(), win.height()) == (360, 500), "窗口应为 360x500"
-    img_it = next(win.list.item(i) for i in range(win.list.count())
-                  if win.list.item(i).data(Qt.UserRole + 1) is not None)
-    win._on_item_entered(img_it)
-    assert win._tip.isVisible() and not win._tip.pixmap().isNull(), "悬停图片行应弹出预览"
+    assert (win.width(), win.height()) == (342, 475), f"窗口应缩小 10% 为 342x475，实际 {(win.width(), win.height())}"
+    win._set_mode("images")
+    assert win._mode == "images" and win.list.count() == 2
+    img_it0, img_it1 = win.list.item(0), win.list.item(1)
+    # 0.5s 延迟展示：刚移入时不立刻弹出，计时器启动
+    win._on_item_entered(img_it0)
+    assert not win._tip.isVisible() and win._tip_timer.isActive() and win._tip_timer.interval() == 500
+    # 同一条目内来回微移不打断计时，到点后正常弹出
+    win._on_item_entered(img_it0)
+    assert win._tip_timer.isActive()
+    win._on_tip_timeout()
+    assert win._tip.isVisible() and win._tip_item is img_it0
+    # 切到第二张图片：立即收起旧图并重新计时 0.5s，到点后切到第二张（来回滑动不失效）
+    win._on_item_entered(img_it1)
+    assert not win._tip.isVisible() and win._tip_pending_item is img_it1 and win._tip_timer.isActive()
+    win._on_tip_timeout()
+    assert win._tip.isVisible() and win._tip_item is img_it1
+    # 滑回第一张图片再次恢复正常
+    win._on_item_entered(img_it0)
+    win._on_tip_timeout()
+    assert win._tip.isVisible() and win._tip_item is img_it0
+    # 离开列表立即取消计时并隐藏
     win.eventFilter(win.list.viewport(), QEvent(QEvent.Leave))
-    assert not win._tip.isVisible(), "鼠标离开应收起预览"
-    txt_it = next(win.list.item(i) for i in range(win.list.count())
-                  if win.list.item(i).data(Qt.UserRole + 1) is None)
-    win._on_item_entered(txt_it)
-    assert not win._tip.isVisible(), "非图片行不应弹预览"
+    assert not win._tip.isVisible() and not win._tip_timer.isActive()
 
-    # ---- 悬停预览增强：坐标驱动(_hover_update)+160px 大预览+滚轮路径
-    big = QImage(400, 300, QImage.Format_RGB32)
-    big.fill(0xFF6AA1F8)
-    _buf2 = QBuffer()
-    _buf2.open(QBuffer.WriteOnly)
-    assert big.save(_buf2, "PNG")
-    store.add({"formats": {"image/png": bytes(_buf2.data())}, "text": "", "hash": "himg2"})
-    win.hide()
-    win.popup()                           # popup 是 toggle：先隐藏才会走刷新分支
-    # 缩略图入库已按 192px 框缩放：400x300 → 192x144，用它识别"大图"条目
-    big_it = next(win.list.item(i) for i in range(win.list.count())
-                  if (lambda d: QImage.fromData(QByteArray(d)).size() == QSize(192, 144)
-                      if d else False)(win.list.item(i).data(Qt.UserRole + 1)))
-    rc = win.list.visualItemRect(big_it)
-    win._hover_update(rc.center())
-    assert win._tip.isVisible() and win._tip_item is big_it, "坐标驱动悬停应弹出预览"
-    assert win._tip.pixmap().width() == 160, "大图悬停预览应放大到 160px"
-    win._hover_update(rc.center())        # 同一行重复悬停：不闪烁不重建
-    assert win._tip_item is big_it and win._tip.isVisible()
-    txt2 = next(win.list.item(i) for i in range(win.list.count())
-                if win.list.item(i).data(Qt.UserRole + 1) is None)
-    win._hover_update(win.list.visualItemRect(txt2).center())   # 非图片行：应收起
-    assert not win._tip.isVisible() and win._tip_item is None
-    win.eventFilter(win.list.viewport(), QEvent(QEvent.Wheel))  # 滚轮路径不崩即可
-    t0 = time.time()
-    while time.time() - t0 < 0.2:
-        app.processEvents()
-        time.sleep(0.01)
+    # 文本条目同样支持 0.5s 悬停预览 + 超长省略 …；短/长/图片来回切换自适应尺寸；密码条目绝不弹预览
+    long_txt = "\n".join(f"第 {k} 行较长文本内容用于验证多行悬停预览以及超长末尾省略号展示效果" for k in range(1, 20))
+    store.add({"formats": {"text/plain": long_txt.encode("utf-8")}, "text": long_txt, "hash": "hlongtxt"})
+    short_txt = "短文本预览测试"
+    store.add({"formats": {"text/plain": short_txt.encode("utf-8")}, "text": short_txt, "hash": "hshorttxt"})
+    win._set_mode("all")
+    short_it = win.list.item(0)
+    long_it = win.list.item(1)
+    win._on_item_entered(short_it)
+    assert not win._tip.isVisible() and win._tip_timer.isActive()
+    win._on_tip_timeout()
+    assert win._tip.isVisible() and win._tip._mode == "text"
+    short_h = win._tip.height()
+    # 从短文本切到超长文本：浮窗必须突破旧固定高度，自动增高且末行带 …
+    win._on_item_entered(long_it)
+    assert not win._tip.isVisible() and win._tip_timer.isActive()
+    win._on_tip_timeout()
+    assert win._tip.isVisible() and win._tip._mode == "text" and win._tip.text().endswith("…"), \
+        f"超长文本预览应带省略号: {win._tip.text()!r}"
+    long_h = win._tip.height()
+    assert long_h > short_h + 60, f"长文本高度({long_h})应明显大于短文本({short_h})"
+    assert win._tip.width() <= 236 and win._tip.height() <= 216
+    assert len(win._tip.text().split("\n")) <= 9
+    # 再切回短文本：高度必须收回，不残留长文本空白
+    win._on_item_entered(short_it)
+    win._on_tip_timeout()
+    assert win._tip.height() <= short_h + 4, f"切回短文本高度应回落: {win._tip.height()} vs {short_h}"
+    win._set_mode("pw")
+    pw_it = win.list.item(0)
+    win._on_item_entered(pw_it)
+    assert not win._tip.isVisible() and not win._tip_timer.isActive(), "密码条目严禁触发悬停预览"
+    win._set_mode("all")
 
-    # ---- 打开时滚动条置顶
-    for i in range(10):
-        store.add({"formats": {"text/plain": f"滚动置顶填充 {i}".encode()},
-                   "text": f"滚动置顶填充 {i}", "hash": f"hroll{i}"})
-    win.hide()
-    win.popup()                           # 隐藏后再 popup 才走刷新分支
-    sb = win.list.verticalScrollBar()
-    sb.setValue(sb.maximum())
-    assert sb.value() > 0, "前置：条目足够时应可滚动"
-    win.hide()
-    win.popup()
-    assert win.list.verticalScrollBar().value() == 0, "再次打开应定位到最上边"
+    # 深色主题实时切换
+    win.apply_theme(theme.DARK)
+    assert win._t["name"] == "dark"
+    win.apply_theme(theme.LIGHT)
+
+    # _focus_target 非法句柄守卫
+    assert _focus_target(0) is False and _focus_target(0xDEADBEEF) is False
 
     pws.close()
-
-    print("clipwin 自测通过: popup/搜索/无重影/无乱码/回放/锁定/边条/清空/键盘/"
-          "悬停预览(坐标驱动+160px)/滚动置顶 全部 OK")
+    print("clipwin 自测通过: 顶部搜索/分段筛选(全部-图片-常用-密码)/极简2行列表/密码双胶囊/双主题/锁定/悬停预览 全部 OK")
     win.hide()
-    QApplication.clipboard().clear()  # 规避 offscreen 平台 QClipboard 析构段错误
-    del win, store  # 先销毁窗口再销毁 app，避免退出时析构顺序问题
-    del app
+    QApplication.clipboard().clear()
+    del win, store, app

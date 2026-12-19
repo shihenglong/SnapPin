@@ -27,8 +27,10 @@ DEFAULTS = {
         "ui_detect": True,          # 窗口吸附
         "border_width": 3,          # 选区边框宽度
         "show_hint": True,          # 显示快捷键提示面板
-        "last_color": "#2E7CF6",    # 记住上次画笔颜色
+        "show_magnifier": True,     # 框选前显示像素放大镜 + 吸色器
+        "last_color": "#2563EB",    # 记住上次画笔颜色
         "line_width": 3,            # 记住上次线条粗细（1-10，值=像素宽）
+        "mosaic_mode": "mosaic",    # mosaic / blur（马赛克 / 高斯模糊）
         "autosave": False,          # 截图完成后自动保存
         "retention_days": 30,       # 自动保存保留天数（0=永久）
         "corner_radius": 8,         # 截图圆角半径（0=直角）
@@ -39,9 +41,13 @@ DEFAULTS = {
         "wheel_zoom_anchor": "topleft",
     },
     "system": {
+        "theme": "light",           # light / dark / system
         "tray_single_click": "settings",  # settings / capture / pin / none
         "autostart": False,
         "check_updates": True,     # 启动后静默检查新版本（GitHub Releases）
+    },
+    "ocr": {
+        "layout_mode": "paragraph",  # paragraph / code / lines
     },
     "translate": {
         "engine": "online",     # online / glm / minimax / custom / ollama / local
@@ -82,9 +88,6 @@ def load() -> dict:
                 cfg[k] = v
     except Exception:
         pass
-    # 一次性迁移：托盘单击由「截图」改为「打开设置」（2026-11 起新默认）
-    if cfg["system"].get("tray_single_click") == "capture":
-        cfg["system"]["tray_single_click"] = "settings"
     return cfg
 
 
@@ -101,8 +104,10 @@ def pw_db_path() -> str:
 def save(cfg: dict) -> None:
     try:
         os.makedirs(APP_DIR, exist_ok=True)
-        with open(CONFIG_PATH, "w", encoding="utf-8") as f:
+        tmp = CONFIG_PATH + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
             json.dump(cfg, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, CONFIG_PATH)
     except Exception:
         pass
 
