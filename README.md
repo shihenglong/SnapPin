@@ -12,7 +12,7 @@
 [![Offline Dict](https://img.shields.io/badge/Offline%20Dict-3.83%20MB%20(398k)-6366F1?style=flat-square)](#原文翻译多引擎--超轻离线兜底)
 [![License](https://img.shields.io/badge/License-MIT-64748B?style=flat-square)](LICENSE)
 
-[立即下载](#下载与更新windows) · [界面预览](#界面预览) · [核心特性](#核心特性) · [快捷键](#快捷键) · [从源码运行](#从源码运行) · [项目结构](#目录结构)
+[立即下载](#下载与更新windows) · [界面预览](#界面预览) · [核心特性](#核心特性) · [快捷键](#快捷键) · [从源码运行](#从源码运行) · [项目结构](#目录结构) · [联系与支持](#联系与支持)
 
 </div>
 
@@ -224,6 +224,14 @@ SnapPin/
 - 跨多显示器同时拉框暂未合并虚拟桌面（当前以触发截图时光标所在屏幕为主）。
 - 贴图重启后自动恢复（应用重启还原此前未关闭的贴图）暂未实现。
 - 内置 3.83 MB 离线翻译为词典与高频短语级兜底，长句与复杂段落建议保持默认的免 Key 在线直连，或配置 Ollama / GLM / MiniMax API。
+
+## 联系与支持
+
+如果在使用中遇到问题、有功能建议，或觉得 SnapPin 帮到了你想要交流 / 投喂请喝杯咖啡，欢迎提交 [GitHub Issue](https://github.com/shihenglong/SnapPin/issues) 或微信扫码联系作者（备注 `SnapPin` 通过更快）：
+
+<p align="center">
+  <img src="docs/img/wechat_qr.png" width="180" alt="微信联系二维码">
+</p>
 
 ## 协议
 
