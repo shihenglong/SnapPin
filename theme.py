@@ -11,8 +11,8 @@ import sys
 from PySide6.QtCore import (Property, QEasingCurve, QPropertyAnimation, QRectF,
                             QSize, Qt, Signal)
 from PySide6.QtGui import QColor, QFont, QPainter, QPalette, QPen
-from PySide6.QtWidgets import (QApplication, QComboBox, QHBoxLayout, QLineEdit,
-                               QToolButton, QWidget)
+from PySide6.QtWidgets import (QApplication, QComboBox, QFrame, QHBoxLayout,
+                               QLineEdit, QToolButton, QWidget)
 
 # ---------------------------------------------------------------- Apple HIG 色板 Token
 LIGHT = {
@@ -262,15 +262,55 @@ class ToggleSwitch(QWidget):
 
 
 class ModernComboBox(QComboBox):
-    """macOS Pop-Up Button 风格下拉框（自绘上下双 chevron，告别传统单箭头）。"""
+    """macOS Pop-Up Button 风格下拉框（自绘上下双 chevron，弹出层透明去黑边）。"""
 
     def __init__(self, theme_tokens: dict = None, parent=None):
         super().__init__(parent)
         self._t = theme_tokens or LIGHT
         self.setCursor(Qt.PointingHandCursor)
+        self._init_popup()
+
+    def _init_popup(self):
+        v = self.view()
+        if v is None:
+            return
+        v.setFrameShape(QFrame.NoFrame)
+        vp = v.viewport()
+        if vp is not None:
+            vp.setAutoFillBackground(False)
+        box = v.window()
+        if box is not None and box is not self.window():
+            box.setWindowFlags(
+                Qt.Popup | Qt.FramelessWindowHint | Qt.NoDropShadowWindowHint)
+            box.setAttribute(Qt.WA_TranslucentBackground, True)
+            box.setAutoFillBackground(False)
+            # 只清空外层容器自身，避免误伤继承自 QFrame 的内层 QAbstractItemView 边框与圆角
+            box.setObjectName("ModernComboPopup")
+            box.setStyleSheet("QFrame#ModernComboPopup{background:transparent;border:none;}")
+        t = self._t
+        v.setStyleSheet(
+            f"QAbstractItemView{{background:{t['card']};color:{t['text']};"
+            f"border:1px solid {t['border_strong']};border-radius:8px;outline:0;padding:4px;"
+            f"selection-background-color:{t['accent']};selection-color:{t['accent_fg']};}}"
+            f"QAbstractItemView::item{{background:transparent;color:{t['text']};"
+            f"min-height:26px;padding:3px 10px;border-radius:5px;border:none;}}"
+            f"QAbstractItemView::item:hover{{background:{t['hover']};color:{t['text']};}}"
+            f"QAbstractItemView::item:selected{{background:{t['accent']};color:{t['accent_fg']};}}")
+
+    def showPopup(self):
+        # 每次弹出前确保容器保持透明无系统黑边，并与框体留出 4px 呼吸间距
+        self._init_popup()
+        super().showPopup()
+        v = self.view()
+        box = v.window() if v is not None else None
+        if box is not None and box is not self.window():
+            g_top = self.mapToGlobal(self.rect().bottomLeft())
+            if box.y() >= g_top.y() - 2:
+                box.move(box.x(), g_top.y() + 4)
 
     def set_theme(self, t: dict):
         self._t = t
+        self._init_popup()
         self.update()
 
     def paintEvent(self, e):

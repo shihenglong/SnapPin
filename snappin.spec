@@ -7,7 +7,7 @@ a = Analysis(
     ["main.py"],
     pathex=[],
     binaries=[],
-    datas=[],
+    datas=[("docs/img/wechat_qr.png", "docs/img")],
     hiddenimports=[
         "PySide6.QtSvg", "PySide6.QtNetwork",
         "PIL.Image", "PIL._imaging",

@@ -1048,6 +1048,90 @@ _LIVE_LANGS = (
 )
 
 
+def _visual_weight(text: str) -> float:
+    """估算文本的视觉宽度权重（CJK 宽字符 2、ASCII/空格 1）。"""
+    w = 0.0
+    for ch in text or "":
+        w += 2.0 if ord(ch) > 0x2E80 else 1.0
+    return max(1.0, w)
+
+
+def _split_translation_to_lines(translated: str, src_lines: list[dict]) -> list[str]:
+    """按语义整体翻译后，把译文按原图每一行的视觉权重与标点/词边界拆回对应行数。"""
+    tr = " ".join((translated or "").splitlines()).strip()
+    n = len(src_lines or [])
+    if not tr:
+        return []
+    if n <= 1:
+        return [tr]
+    weights = [_visual_weight(ln.get("text", "")) for ln in src_lines]
+    total_w = sum(weights)
+    tr_w = _visual_weight(tr)
+    if tr_w < n * 3.0:
+        return [tr]
+
+    prefix = [0.0]
+    for ch in tr:
+        prefix.append(prefix[-1] + (2.0 if ord(ch) > 0x2E80 else 1.0))
+    L = len(tr)
+    full_w = prefix[-1]
+    strong_brks = set("，。；：！？,.;:!?")
+    soft_brks = set("、 ")
+
+    cuts = [0]
+    acc_ratio = 0.0
+    for i in range(n - 1):
+        acc_ratio += weights[i] / total_w
+        target_w = full_w * acc_ratio
+        prev = cuts[-1] + 1
+        max_pos = L - (n - 1 - i)
+        if prev >= max_pos:
+            cuts.append(max(cuts[-1], min(L, max_pos)))
+            continue
+        best_idx = min(range(prev, max_pos + 1), key=lambda k: abs(prefix[k] - target_w))
+        win = max(6, int(L / n * 0.32))
+        lo = max(prev, best_idx - win)
+        hi = min(max_pos, best_idx + win)
+        chosen = best_idx
+        best_score = 1e9
+        for k in range(lo, hi + 1):
+            ch_prev = tr[k - 1]
+            ch_cur = tr[k] if k < L else ""
+            if ch_prev in strong_brks:
+                penalty = 0.0
+            elif ch_prev in soft_brks or ch_cur == " ":
+                penalty = 1.6
+            elif ord(ch_prev) <= 127 and ord(ch_cur) <= 127 and ch_prev.isalnum() and ch_cur.isalnum():
+                penalty = 14.0
+            else:
+                penalty = 4.2
+            score = abs(prefix[k] - target_w) + penalty
+            if score < best_score:
+                best_score = score
+                chosen = k
+        cuts.append(chosen)
+    cuts.append(L)
+
+    out = []
+    for a, b in zip(cuts, cuts[1:]):
+        seg = tr[a:b].strip()
+        if seg:
+            out.append(seg)
+    return out or [tr]
+
+
+def _format_live_translated(paras: list[dict], results: list[str]) -> str:
+    """把整段翻译结果按原始截图的段落与行数排版回实时翻译窗。"""
+    blocks = []
+    for p, tr in zip(paras or [], results or []):
+        if not (tr or "").strip():
+            continue
+        lines = _split_translation_to_lines(tr, p.get("lines") or [])
+        if lines:
+            blocks.append("\n".join(lines))
+    return "\n\n".join(blocks).strip()
+
+
 class LiveTranslateOverlay(QWidget):
     """屏幕区域实时自动翻译浮窗：自动监测区域变化 → OCR → 独立通道译文展示。
 
@@ -1130,7 +1214,11 @@ class LiveTranslateOverlay(QWidget):
             f"QComboBox::drop-down{{border:none;width:18px;background:transparent;}}"
             f"QComboBox::down-arrow{{image:none;border:none;}}"
             f"QComboBox QAbstractItemView{{background:{self._t['card']};color:{self._t['text']};"
-            f"border:1px solid {self._t['border_strong']};border-radius:6px;outline:0;}}")
+            f"border:1px solid {self._t['border_strong']};border-radius:8px;outline:0;padding:3px;}}"
+            f"QComboBox QAbstractItemView::item{{background:{self._t['card']};color:{self._t['text']};"
+            f"min-height:24px;padding:2px 8px;border-radius:5px;border:none;}}"
+            f"QComboBox QAbstractItemView::item:hover{{background:{self._t['hover']};}}"
+            f"QComboBox QAbstractItemView::item:selected{{background:{self._t['accent']};color:{self._t['accent_fg']};}}")
         self._lang_cb.currentIndexChanged.connect(self._on_lang_changed)
         hdr.addWidget(self._lang_cb)
 
@@ -1211,15 +1299,16 @@ class LiveTranslateOverlay(QWidget):
             return
         self._target_lang = str(lang)
         self._last_key = ""
-        if self._last_src:
-            # 已有原文：直接切换语种立即重译，不改变全局配置
-            self._translate_lines([ln for ln in self._last_src.splitlines() if ln.strip()])
+        if getattr(self, "_last_paras", None):
+            # 已有原文段落：直接切换语种按句子重译并映射回原始行，不改变全局配置
+            self._translate_paras(self._last_paras)
         else:
             self._manual_refresh()
 
     def _manual_refresh(self):
         self._last_key = ""
         self._last_src = ""
+        self._last_paras = []
         self._last_thumb = None
         self._need_ocr = True
         self._busy = False
@@ -1356,7 +1445,8 @@ class LiveTranslateOverlay(QWidget):
             self._busy = False
             return
         import ocr_layout
-        paras = [p["text"] for p in ocr_layout.merge_paragraphs(items or []) if p.get("text")]
+        para_objs = [p for p in ocr_layout.merge_paragraphs(items or []) if p.get("text")]
+        paras = [p["text"] for p in para_objs]
         src = "\n".join(paras).strip()
         if not src:
             self._busy = False
@@ -1365,6 +1455,7 @@ class LiveTranslateOverlay(QWidget):
                 self._out.setPlaceholderText("监控区域未识别到文字，画面变化将自动更新")
             return
         self._last_src = src
+        self._last_paras = para_objs
         key = f"{self._target_lang}|{src}"
         if key == self._last_key:
             self._busy = False
@@ -1376,10 +1467,11 @@ class LiveTranslateOverlay(QWidget):
             self._busy = False
             self._badge.setText("● 实时翻译")
             return
-        self._translate_lines(paras, cache_key=key)
+        self._translate_paras(para_objs, cache_key=key)
 
-    def _translate_lines(self, paras: list, cache_key: str = None):
+    def _translate_paras(self, para_objs: list[dict], cache_key: str = None):
         import translate
+        paras = [p["text"] for p in (para_objs or []) if p.get("text")]
         if not paras:
             self._busy = False
             return
@@ -1390,6 +1482,7 @@ class LiveTranslateOverlay(QWidget):
             self._busy = False
             self._need_ocr = True
             return
+        self._pending_paras = list(para_objs)
         self._pending_cache_key = cache_key or f"{self._target_lang}|{'\\n'.join(paras)}"
         self._busy = True
         self._badge.setText("● 翻译中…")
@@ -1406,7 +1499,11 @@ class LiveTranslateOverlay(QWidget):
         if self._closed:
             return
         self._badge.setText("● 实时翻译")
-        text = "\n".join(r for r in (results or []) if r).strip()
+        para_objs = getattr(self, "_pending_paras", None) or []
+        if para_objs and len(para_objs) == len(results or []):
+            text = _format_live_translated(para_objs, results)
+        else:
+            text = "\n".join(r for r in (results or []) if r).strip()
         if text:
             k = getattr(self, "_pending_cache_key", "")
             self._last_key = k
@@ -1762,12 +1859,14 @@ class CaptureOverlay(QWidget):
     sig_copied = Signal()                          # 已复制到剪贴板（复制关闭/Enter）
     sig_cancelled = Signal()
 
-    def __init__(self, screen, cfg, parent=None, ocr_runner=None, translator=None):
+    def __init__(self, screen, cfg, parent=None, ocr_runner=None, translator=None,
+                 auto_action: str = ""):
         super().__init__(parent)
         self._screen = screen
         self._cfg = cfg
         self._ocr_runner = ocr_runner
         self._translator = translator
+        self._auto_action = (auto_action or "").strip()
         self._t = theme.tokens(cfg)
         self.setWindowFlags(Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool)
         self.setMouseTracking(True)
@@ -2411,8 +2510,11 @@ class CaptureOverlay(QWidget):
                 win = self._window_at(QCursor.pos())
                 self._sel = win if not win.isNull() else QRect()
             if not self._sel.isNull():
-                self._place_toolbar()
-                self._update_tip(self._sel)
+                if self._auto_action:
+                    QTimer.singleShot(0, self._dispatch_auto_action)
+                else:
+                    self._place_toolbar()
+                    self._update_tip(self._sel)
             else:
                 self._tip.hide()
             self.update()
@@ -2649,6 +2751,24 @@ class CaptureOverlay(QWidget):
             self._scan_qrcode()
         elif name == "live_tr":
             self._start_live_translate()
+
+    def _dispatch_auto_action(self):
+        act = self._auto_action
+        self._auto_action = ""
+        if not act or self._sel.isNull():
+            return
+        if act == "pin":
+            self._finish("pin")
+        elif act == "translate":
+            self._finish("pin_translate")
+        elif act == "live_tr":
+            self._start_live_translate()
+        elif act == "longshot":
+            self._enter_longshot()
+        elif act == "qrcode":
+            self._scan_qrcode()
+        elif act == "gif":
+            self._enter_gif()
 
     def _begin_text(self, pos, edit_index=None, initial="", color=None):
         if self._text_edit is not None:
@@ -4214,7 +4334,8 @@ class CaptureOverlay(QWidget):
         if getattr(self, "_longshot", False) or getattr(self, "_gif", False):
             # 边框画成紧贴洞口的实心色带（洞内被 mask 镂空，只有洞外可见）：
             # adjusted(-2)+宽4 → 恰好覆盖 [sel边缘, sel边缘+4]，滚动时始终可见
-            color = "#EF4444"                  # 长截图/GIF 模式红框
+            # 长截图使用与钉图一致的蓝色 accent，GIF 录制保留红色作为录制提示
+            color = self._t["accent"] if getattr(self, "_longshot", False) else "#EF4444"
             p.setPen(QPen(QColor(color), 4))
             p.setBrush(Qt.NoBrush)
             p.drawRect(self._sel.adjusted(-2, -2, 2, 2))

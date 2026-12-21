@@ -7,9 +7,11 @@
 - 全面采用自绘 Apple 控件：ToggleSwitch、双箭头 ModernComboBox、AppleStepper、苹果风键帽 HotkeyEdit。
 """
 import os
+import sys
 
-from PySide6.QtCore import QRectF, QSize, QTimer, Qt, Signal
-from PySide6.QtGui import QBrush, QColor, QIcon, QKeyEvent, QPainter, QPainterPath, QPen, QPixmap
+from PySide6.QtCore import QEvent, QPoint, QRectF, QSize, QTimer, QUrl, Qt, Signal
+from PySide6.QtGui import (QBrush, QColor, QDesktopServices, QIcon, QKeyEvent,
+                           QPainter, QPainterPath, QPen, QPixmap)
 from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import (QApplication, QDialog, QFileDialog, QFrame,
                                QHBoxLayout, QLabel, QLineEdit, QListWidget,
@@ -23,7 +25,7 @@ import theme
 import translate
 import updater
 import version
-from hotkeys import split_combos
+from hotkeys import combo_key, split_combos
 from icons import APP_ICON_SVG, icon, pixmap as svg_pixmap
 
 _TR_ENGINES = [
@@ -105,11 +107,16 @@ def _squircle_icon(icon_name: str, bg_hex: str, size: int = 22) -> QIcon:
 
 def _build_qss(t: dict) -> str:
     return (
-        f"#SettingsWin{{background:{t['bg']};color:{t['text']};font-family:{theme.FONT_UI};}}"
-        f"#Sidebar{{background:{t['sidebar']};border-right:1px solid {t['border']};}}"
+        f"#SettingsWin{{background:transparent;color:{t['text']};font-family:{theme.FONT_UI};}}"
+        f"#SettingsShell{{background:{t['bg']};border:1px solid {t['border_strong']};border-radius:12px;}}"
+        f"#Sidebar{{background:{t['sidebar']};border-right:1px solid {t['border']};"
+        f"border-top-left-radius:12px;border-bottom-left-radius:12px;}}"
         f"#BrandName{{font-size:14px;font-weight:700;color:{t['text']};background:transparent;}}"
         f"#BrandVer{{font-size:11px;font-weight:500;color:{t['muted']};background:transparent;"
         f"font-family:{theme.FONT_MONO};}}"
+        f"#WinCloseBtn{{border:none;border-radius:7px;background:transparent;padding:0;}}"
+        f"#WinCloseBtn:hover{{background:#EF4444;}}"
+        f"#WinCloseBtn:pressed{{background:#DC2626;}}"
         f"#SideSearch{{border:1px solid {t['border']};border-radius:8px;"
         f"background:{t['card']};color:{t['text']};padding:4px 8px 4px 4px;font-size:12px;}}"
         f"#SideSearch:focus{{border-color:{t['accent']};}}"
@@ -145,9 +152,10 @@ def _build_qss(t: dict) -> str:
         f"QComboBox::drop-down{{border:none;width:24px;background:transparent;}}"
         f"QComboBox::down-arrow{{image:none;border:none;}}"
         f"QComboBox QAbstractItemView{{background:{t['card']};border:1px solid {t['border_strong']};"
-        f"border-radius:8px;color:{t['text']};outline:0;padding:4px;}}"
+        f"border-radius:8px;color:{t['text']};outline:0;padding:4px;"
+        f"selection-background-color:{t['accent']};selection-color:{t['accent_fg']};}}"
         f"QComboBox QAbstractItemView::item{{background:{t['card']};color:{t['text']};"
-        f"min-height:26px;padding:3px 10px;border-radius:5px;}}"
+        f"min-height:26px;padding:3px 10px;border-radius:5px;border:none;}}"
         f"QComboBox QAbstractItemView::item:hover{{background:{t['hover']};}}"
         f"QComboBox QAbstractItemView::item:selected{{background:{t['accent']};color:{t['accent_fg']};}}"
         f"QLineEdit{{border:1px solid {t['border_strong']};border-radius:8px;padding:5px 10px;"
@@ -156,7 +164,8 @@ def _build_qss(t: dict) -> str:
         f"QToolButton{{border:1px solid {t['border_strong']};border-radius:7px;"
         f"background:{t['card']};padding:4px 10px;color:{t['text2']};font-size:12px;}}"
         f"QToolButton:hover{{background:{t['hover']};color:{t['text']};}}"
-        f"#BtnBar{{background:{t['bg']};border-top:1px solid {t['border']};}}"
+        f"#BtnBar{{background:{t['bg']};border-top:1px solid {t['border']};"
+        f"border-bottom-right-radius:12px;}}"
         f"QProgressBar{{border:none;border-radius:3px;background:{t['raised']};text-align:center;}}"
         f"QProgressBar::chunk{{background:{t['accent']};border-radius:3px;}}"
         f"QScrollArea{{background:transparent;border:none;}}"
@@ -274,8 +283,9 @@ class _AppearanceCard(QWidget):
 
 
 class HotkeyEdit(QPushButton):
-    """macOS 扁平浅灰圆角键帽快捷键录入器；Delete/Backspace 清空，空值显示「未设置」。"""
+    """macOS 扁平浅灰圆角键帽快捷键录入器；Delete/Backspace/Esc 清空绑定，空值显示「未设置」。"""
     changed = Signal(str)
+    capture_changed = Signal(bool)
     _EMPTY_TEXT = "未设置"
 
     def __init__(self, combo, theme_tokens: dict = None, parent=None):
@@ -283,9 +293,21 @@ class HotkeyEdit(QPushButton):
         self.combo = combo or ""
         self._capturing = False
         self._t = theme_tokens or theme.LIGHT
+        self.conflict_checker = None
         self.setFixedSize(148, 28)
         self.setCursor(Qt.PointingHandCursor)
         self._sync_text()
+
+    def set_capturing(self, on: bool):
+        on = bool(on)
+        if self._capturing == on:
+            return
+        self._capturing = on
+        self._sync_text()
+        self.capture_changed.emit(on)
+
+    def is_capturing(self) -> bool:
+        return self._capturing
 
     def set_theme(self, t: dict):
         self._t = t
@@ -316,14 +338,12 @@ class HotkeyEdit(QPushButton):
 
     def mousePressEvent(self, e):
         if not self._capturing:
-            self._capturing = True
-            self._sync_text()
+            self.set_capturing(True)
         e.accept()
 
     def focusOutEvent(self, e):
         if self._capturing:
-            self._capturing = False
-            self._sync_text()
+            self.set_capturing(False)
         super().focusOutEvent(e)
 
     def keyPressEvent(self, ev: QKeyEvent):
@@ -331,17 +351,14 @@ class HotkeyEdit(QPushButton):
             return super().keyPressEvent(ev)
         key = ev.key()
         mods = ev.modifiers()
-        if key == Qt.Key_Escape:
-            self._capturing = False
-            self._sync_text()
-            return
-        if key in (Qt.Key_Delete, Qt.Key_Backspace):
+        if key in (Qt.Key_Escape, Qt.Key_Delete, Qt.Key_Backspace):
             self.combo = ""
-            self._capturing = False
-            self._sync_text()
+            self.set_capturing(False)
             self.changed.emit("")
+            ev.accept()
             return
         if key in (Qt.Key_Control, Qt.Key_Shift, Qt.Key_Alt, Qt.Key_Meta):
+            ev.accept()
             return
         names = []
         if mods & Qt.ControlModifier:
@@ -368,12 +385,21 @@ class HotkeyEdit(QPushButton):
             k = (kmap.get(key) or _HK_PUNCT_KEYS.get(key)
                  or _HK_SHIFT_KEYS.get(key) or ev.text().strip().upper())
         if not k:
+            ev.accept()
             return
         names.append(k)
-        self.combo = "+".join(names)
-        self._capturing = False
-        self._sync_text()
+        new_combo = "+".join(names)
+        # 冲突检查：若与其他（或同功能另一槽位）冲突则拒绝绑定并保持原值
+        if callable(self.conflict_checker):
+            msg = self.conflict_checker(self, new_combo)
+            if msg:
+                self.set_capturing(False)
+                ev.accept()
+                return
+        self.combo = new_combo
+        self.set_capturing(False)
         self.changed.emit(self.combo)
+        ev.accept()
 
 
 def _join_combos(*combos) -> str:
@@ -395,25 +421,34 @@ class SettingsDialog(QDialog):
         self._combos: list[theme.ModernComboBox] = []
         self._steppers: list[theme.AppleStepper] = []
         self._hotkeys: list[HotkeyEdit] = []
+        self._hk_labels: dict[HotkeyEdit, str] = {}
         self.upd_status.connect(self._on_upd_status)
         self._wired_flow = None
         self._own_flow = None
         self._upd_prompted = False
 
+        self._drag_off: QPoint | None = None
+
         self.setWindowTitle("SnapPin 设置")
         self.setObjectName("SettingsWin")
-        self.setWindowFlags(Qt.Dialog | Qt.WindowCloseButtonHint)
+        # 无边框一体式圆角窗口：消除重复系统标题栏，只保留左上角单一品牌区与右上角内置关闭按钮
+        self.setWindowFlags(Qt.Dialog | Qt.FramelessWindowHint)
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
         self.setFixedSize(920, 628)
 
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(0)
-        body = QHBoxLayout()
+        self._shell = QFrame(self)
+        self._shell.setObjectName("SettingsShell")
+        root.addWidget(self._shell)
+
+        body = QHBoxLayout(self._shell)
         body.setContentsMargins(0, 0, 0, 0)
         body.setSpacing(0)
 
         # ---- 左侧 Apple 磨砂感侧栏
-        sidebar = QWidget(self)
+        sidebar = QWidget(self._shell)
         sidebar.setObjectName("Sidebar")
         sidebar.setFixedWidth(226)
         navbox = QVBoxLayout(sidebar)
@@ -463,18 +498,29 @@ class SettingsDialog(QDialog):
         body.addWidget(sidebar)
 
         # ---- 右侧内容区
-        right = QWidget(self)
+        right = QWidget(self._shell)
         rcol = QVBoxLayout(right)
         rcol.setContentsMargins(0, 0, 0, 0)
         rcol.setSpacing(0)
 
         hdr = QWidget(right)
-        hcol = QVBoxLayout(hdr)
-        hcol.setContentsMargins(28, 20, 28, 10)
-        hcol.setSpacing(0)
+        hrow = QHBoxLayout(hdr)
+        hrow.setContentsMargins(28, 18, 14, 10)
+        hrow.setSpacing(8)
         self._page_title = QLabel("", hdr)
         self._page_title.setObjectName("PageTitle")
-        hcol.addWidget(self._page_title)
+        hrow.addWidget(self._page_title, 1)
+
+        self._btn_win_close = QToolButton(hdr)
+        self._btn_win_close.setObjectName("WinCloseBtn")
+        self._btn_win_close.setIconSize(QSize(14, 14))
+        self._btn_win_close.setFixedSize(28, 28)
+        self._btn_win_close.setCursor(Qt.PointingHandCursor)
+        self._btn_win_close.setFocusPolicy(Qt.NoFocus)
+        self._btn_win_close.setToolTip("关闭 (Esc)")
+        self._btn_win_close.clicked.connect(self.reject)
+        self._btn_win_close.installEventFilter(self)
+        hrow.addWidget(self._btn_win_close, 0, Qt.AlignTop | Qt.AlignRight)
         rcol.addWidget(hdr)
 
         self.stack = QStackedWidget(right)
@@ -512,7 +558,6 @@ class SettingsDialog(QDialog):
         rcol.addWidget(bar)
 
         body.addWidget(right, 1)
-        root.addLayout(body, 1)
 
         self.nav.currentRowChanged.connect(self._on_nav_changed)
         self.apply_theme(self._t)
@@ -520,6 +565,7 @@ class SettingsDialog(QDialog):
         self.nav.setFocus()
 
     def _clear_saved_tip(self):
+        self._saved_tip.setStyleSheet("")
         self._saved_tip.setText("")
 
     def _filter_nav(self, text: str):
@@ -551,6 +597,7 @@ class SettingsDialog(QDialog):
         self._t = t
         self.setStyleSheet(_build_qss(t))
         self._side_search_act.setIcon(icon("search", t["muted"], 14, 1.5))
+        self._btn_win_close.setIcon(icon("close", t["text2"], 14, 1.6))
         for sw in self._switches:
             sw.set_theme(t)
         for cb in self._combos:
@@ -561,12 +608,91 @@ class SettingsDialog(QDialog):
             hk.set_theme(t)
         self._sync_theme_cards()
 
+    def eventFilter(self, obj, e):
+        if obj is self._btn_win_close:
+            if e.type() == QEvent.Enter:
+                self._btn_win_close.setIcon(icon("close", "#FFFFFF", 14, 1.8))
+            elif e.type() == QEvent.Leave:
+                self._btn_win_close.setIcon(icon("close", self._t["text2"], 14, 1.6))
+        return super().eventFilter(obj, e)
+
+    def mousePressEvent(self, e):
+        if e.button() == Qt.LeftButton:
+            self._drag_off = e.globalPosition().toPoint() - self.frameGeometry().topLeft()
+            e.accept()
+            return
+        super().mousePressEvent(e)
+
+    def mouseMoveEvent(self, e):
+        if self._drag_off is not None and (e.buttons() & Qt.LeftButton):
+            self.move(e.globalPosition().toPoint() - self._drag_off)
+            e.accept()
+            return
+        super().mouseMoveEvent(e)
+
+    def mouseReleaseEvent(self, e):
+        if e.button() == Qt.LeftButton and self._drag_off is not None:
+            self._drag_off = None
+            e.accept()
+            return
+        super().mouseReleaseEvent(e)
+
     def show_up(self):
         self._sync_from_cfg()
         self._wire_flow()
         self.show()
         import winfront
         winfront.force_front(self)
+
+    def is_capturing_hotkey(self) -> bool:
+        return any(hk.is_capturing() for hk in self._hotkeys)
+
+    def _on_hk_capture_changed(self, _on: bool):
+        app = getattr(self, "_app", None)
+        if app is None or not hasattr(app, "set_hotkeys_paused"):
+            return
+        app.set_hotkeys_paused(self.is_capturing_hotkey())
+
+    def _show_hk_warning(self, msg: str, popup: bool = True):
+        self._saved_tip.setStyleSheet(f"color:#EF4444;font-size:11.5px;font-weight:600;background:transparent;")
+        self._saved_tip.setText(f"⚠ {msg}")
+        self._saved_timer.start(4500)
+        if popup and (QApplication.platformName() or "").lower() != "offscreen":
+            QMessageBox.warning(self, "快捷键冲突", msg)
+
+    def _check_hk_conflict(self, editor: HotkeyEdit, new_combo: str) -> str:
+        nk = combo_key(new_combo)
+        if nk is None:
+            msg = f"无法识别快捷键「{new_combo}」"
+            self._show_hk_warning(msg, popup=False)
+            return msg
+        my_name = self._hk_labels.get(editor, "")
+        for other in self._hotkeys:
+            if other is editor or not other.combo:
+                continue
+            if combo_key(other.combo) == nk:
+                other_name = self._hk_labels.get(other, "其他功能")
+                if other_name == my_name:
+                    msg = f"「{new_combo}」已绑定在当前功能，无需重复设置"
+                else:
+                    msg = f"「{new_combo}」已被「{other_name}」使用，请换一个组合键"
+                self._show_hk_warning(msg, popup=True)
+                return msg
+        return ""
+
+    def show_hk_notice(self, text: str):
+        """供主程序回传全局热键注册失败/外部软件占用提示。"""
+        if text:
+            self._show_hk_warning(text, popup=False)
+
+    def hideEvent(self, e):
+        for hk in self._hotkeys:
+            if hk.is_capturing():
+                hk.set_capturing(False)
+        app = getattr(self, "_app", None)
+        if app is not None and hasattr(app, "set_hotkeys_paused"):
+            app.set_hotkeys_paused(False)
+        super().hideEvent(e)
 
     def _sync_from_cfg(self):
         c = self._cfg
@@ -634,6 +760,12 @@ class SettingsDialog(QDialog):
             (hk.get("pin_clipboard", ""), self.hk_pin, self.hk_pin2),
             (hk.get("close_all_pins", ""), self.hk_close, self.hk_close2),
             (hk.get("hide_show_pins", ""), self.hk_hide, self.hk_hide2),
+            (hk.get("capture_pin", ""), self.hk_cap_pin, self.hk_cap_pin2),
+            (hk.get("capture_live_tr", ""), self.hk_cap_live_tr, self.hk_cap_live_tr2),
+            (hk.get("capture_translate", ""), self.hk_cap_tr, self.hk_cap_tr2),
+            (hk.get("capture_longshot", ""), self.hk_cap_longshot, self.hk_cap_longshot2),
+            (hk.get("capture_qr", ""), self.hk_cap_qr, self.hk_cap_qr2),
+            (hk.get("capture_gif", ""), self.hk_cap_gif, self.hk_cap_gif2),
             (cc.get("hotkey", "Alt+V"), self.hk_clip, self.hk_clip2),
         ):
             parts = split_combos(value)
@@ -1074,7 +1206,11 @@ class SettingsDialog(QDialog):
         parts = split_combos(value)
         first = HotkeyEdit(parts[0] if parts else "", self._t)
         second = HotkeyEdit(parts[1] if len(parts) > 1 else "", self._t)
-        self._hotkeys.extend((first, second))
+        for ed in (first, second):
+            self._hotkeys.append(ed)
+            self._hk_labels[ed] = name
+            ed.capture_changed.connect(self._on_hk_capture_changed)
+            ed.conflict_checker = self._check_hk_conflict
         box = QWidget()
         h = QHBoxLayout(box)
         h.setContentsMargins(0, 0, 0, 0)
@@ -1096,10 +1232,24 @@ class SettingsDialog(QDialog):
         r_clip, self.hk_clip, self.hk_clip2 = self._hk_row(
             "剪贴板历史", self._cfg["clip"].get("hotkey", "Alt+V"),
             "呼出或隐藏剪贴板与密码快贴面板")
+        r_cpin, self.hk_cap_pin, self.hk_cap_pin2 = self._hk_row(
+            "钉图", hk.get("capture_pin"), "框选区域后直接钉到桌面")
+        r_clive, self.hk_cap_live_tr, self.hk_cap_live_tr2 = self._hk_row(
+            "实时翻译", hk.get("capture_live_tr"), "框选区域后直接启动屏幕实时翻译")
+        r_ctr, self.hk_cap_tr, self.hk_cap_tr2 = self._hk_row(
+            "原图翻译", hk.get("capture_translate"), "框选区域后直接钉图并整图翻译替换")
+        r_cls, self.hk_cap_longshot, self.hk_cap_longshot2 = self._hk_row(
+            "长截图", hk.get("capture_longshot"), "框选区域后直接进入滚动长截图")
+        r_cqr, self.hk_cap_qr, self.hk_cap_qr2 = self._hk_row(
+            "二维码扫描", hk.get("capture_qr"), "框选区域后直接识别二维码")
+        r_cgif, self.hk_cap_gif, self.hk_cap_gif2 = self._hk_row(
+            "GIF 录制", hk.get("capture_gif"), "框选区域后直接进入 GIF 录制")
         return self._page(
             self._card("截图与贴图", [r_cap, r_pin, r_close, r_hide]),
+            self._card("一键快捷动作（框选松手即直达）",
+                       [r_cpin, r_clive, r_ctr, r_cls, r_cqr, r_cgif]),
             self._card("剪贴板", [r_clip],
-                       footer_note="每个功能可绑主、备两组快捷键；单击键帽后直接按下目标组合键录入，Delete / Backspace 清空，Esc 取消。"))
+                       footer_note="每个功能可绑主、备两组快捷键；单击键帽后直接按下目标组合键录入，Esc / Delete / Backspace 取消绑定。"))
 
     def _page_about(self):
         self.chk_updates = self._switch(bool(self._cfg["system"].get("check_updates", True)))
@@ -1110,6 +1260,20 @@ class SettingsDialog(QDialog):
         btn_dir = QPushButton("打开数据目录")
         btn_dir.setCursor(Qt.PointingHandCursor)
         btn_dir.clicked.connect(self._open_data_dir)
+
+        btn_wechat = QPushButton("查看微信二维码")
+        btn_wechat.setCursor(Qt.PointingHandCursor)
+        btn_wechat.clicked.connect(self._show_wechat_qr)
+
+        btn_issues = QPushButton("GitHub Issues")
+        btn_issues.setCursor(Qt.PointingHandCursor)
+        btn_issues.clicked.connect(
+            lambda: QDesktopServices.openUrl(QUrl(f"https://github.com/{version.REPO}/issues")))
+
+        btn_star = QPushButton("★ GitHub Star")
+        btn_star.setCursor(Qt.PointingHandCursor)
+        btn_star.clicked.connect(
+            lambda: QDesktopServices.openUrl(QUrl(f"https://github.com/{version.REPO}")))
 
         self.upd_label = self._note("")
         self.upd_bar = QProgressBar()
@@ -1136,10 +1300,68 @@ class SettingsDialog(QDialog):
         self._set_row_visible(bar_wrap, False)
         return self._page(
             card_ver,
+            self._card("联系与支持", [
+                self._row("微信联系", btn_wechat, "有问题、建议或想请作者喝杯咖啡，扫码联系"),
+                self._row("问题反馈", btn_issues, f"github.com/{version.REPO}/issues"),
+                self._row("支持项目", btn_star, "如果 SnapPin 帮到了你，欢迎点个 Star 支持"),
+            ], footer_note="添加微信时备注 SnapPin 通过更快。"),
             self._card("本地数据", [
                 self._row("数据目录", btn_dir, "所有配置、剪贴板与加密密码均存储于本机"),
                 self._note(paths),
             ]))
+
+    @staticmethod
+    def _wechat_qr_path() -> str:
+        rel = os.path.join("docs", "img", "wechat_qr.png")
+        meipass = getattr(sys, "_MEIPASS", "")
+        if meipass:
+            p = os.path.join(meipass, rel)
+            if os.path.isfile(p):
+                return p
+        return os.path.join(config.app_root(), rel)
+
+    def _show_wechat_qr(self):
+        t = self._t
+        dlg = QDialog(self)
+        dlg.setWindowTitle("联系作者（微信）")
+        dlg.setWindowFlags(Qt.Dialog | Qt.WindowCloseButtonHint)
+        dlg.setFixedWidth(296)
+        dlg.setStyleSheet(
+            f"QDialog{{background:{t['card']};font-family:{theme.FONT_UI};}}"
+            f"QLabel{{color:{t['text']};background:transparent;}}"
+            f"QPushButton{{background:{t['raised']};color:{t['text']};"
+            f"border:1px solid {t['border_strong']};border-radius:8px;padding:6px 18px;font-size:12.5px;}}"
+            f"QPushButton:hover{{background:{t['hover']};}}")
+        lay = QVBoxLayout(dlg)
+        lay.setContentsMargins(24, 20, 24, 18)
+        lay.setSpacing(12)
+
+        title = QLabel("微信扫码联系作者", dlg)
+        title.setAlignment(Qt.AlignCenter)
+        title.setStyleSheet(f"font-size:14.5px;font-weight:700;color:{t['text']};")
+        lay.addWidget(title)
+
+        qr_lab = QLabel(dlg)
+        qr_lab.setAlignment(Qt.AlignCenter)
+        qr_path = self._wechat_qr_path()
+        pm = QPixmap(qr_path) if os.path.isfile(qr_path) else QPixmap()
+        if not pm.isNull():
+            qr_lab.setPixmap(pm.scaled(220, 220, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+        else:
+            qr_lab.setText("未找到二维码图片")
+            qr_lab.setStyleSheet(f"color:{t['muted']};padding:40px 0;")
+        lay.addWidget(qr_lab, 0, Qt.AlignCenter)
+
+        hint = QLabel("遇到问题、功能建议或投喂请喝咖啡\n备注 SnapPin 通过更快", dlg)
+        hint.setAlignment(Qt.AlignCenter)
+        hint.setStyleSheet(f"font-size:12px;color:{t['muted']};")
+        lay.addWidget(hint)
+
+        btn_ok = QPushButton("关闭", dlg)
+        btn_ok.setCursor(Qt.PointingHandCursor)
+        btn_ok.clicked.connect(dlg.accept)
+        lay.addWidget(btn_ok, 0, Qt.AlignCenter)
+        dlg.exec()
 
     def _open_data_dir(self):
         try:
@@ -1307,6 +1529,12 @@ class SettingsDialog(QDialog):
         c["hotkeys"]["pin_clipboard"] = _join_combos(self.hk_pin.combo, self.hk_pin2.combo)
         c["hotkeys"]["close_all_pins"] = _join_combos(self.hk_close.combo, self.hk_close2.combo)
         c["hotkeys"]["hide_show_pins"] = _join_combos(self.hk_hide.combo, self.hk_hide2.combo)
+        c["hotkeys"]["capture_pin"] = _join_combos(self.hk_cap_pin.combo, self.hk_cap_pin2.combo)
+        c["hotkeys"]["capture_live_tr"] = _join_combos(self.hk_cap_live_tr.combo, self.hk_cap_live_tr2.combo)
+        c["hotkeys"]["capture_translate"] = _join_combos(self.hk_cap_tr.combo, self.hk_cap_tr2.combo)
+        c["hotkeys"]["capture_longshot"] = _join_combos(self.hk_cap_longshot.combo, self.hk_cap_longshot2.combo)
+        c["hotkeys"]["capture_qr"] = _join_combos(self.hk_cap_qr.combo, self.hk_cap_qr2.combo)
+        c["hotkeys"]["capture_gif"] = _join_combos(self.hk_cap_gif.combo, self.hk_cap_gif2.combo)
 
     def _apply_all(self):
         self._collect()
@@ -1314,9 +1542,11 @@ class SettingsDialog(QDialog):
         self._refresh_tr_status()
 
     def _on_apply_clicked(self):
+        self._saved_tip.setStyleSheet("")
         self._apply_all()
-        self._saved_tip.setText("✓ 已应用并保存")
-        self._saved_timer.start(1800)
+        if not self._saved_tip.text().startswith("⚠"):
+            self._saved_tip.setText("✓ 已应用并保存")
+            self._saved_timer.start(1800)
 
     def _on_ok_clicked(self):
         self._apply_all()
@@ -1392,6 +1622,23 @@ if __name__ == "__main__":
     assert he2.combo == "" and he2.text() == "未设置"
     dlg._collect()
     assert dlg._cfg["hotkeys"]["capture"] == "Ctrl+1"
+    # 按 Esc 同样取消该快捷键绑定
+    he2._capturing = True
+    he2.combo = "Ctrl+Alt+8"
+    he2.keyPressEvent(QKeyEvent(QEvent.KeyPress, Qt.Key_Escape, Qt.NoModifier))
+    assert he2.combo == "" and he2.text() == "未设置" and not he2._capturing
+    # 快捷键录入态：暂停/恢复回调 + 冲突检测拒绝覆盖并提示
+    pause_log = []
+    class _FakeApp:
+        def set_hotkeys_paused(self, paused):
+            pause_log.append(paused)
+    dlg._app = _FakeApp()
+    dlg.hk_cap_pin.set_capturing(True)
+    assert pause_log == [True] and dlg.is_capturing_hotkey()
+    dlg.hk_cap_pin.keyPressEvent(QKeyEvent(QEvent.KeyPress, Qt.Key_1, Qt.ControlModifier, text="1"))
+    assert dlg.hk_cap_pin.combo == "" and "区域截图" in dlg._saved_tip.text()
+    assert pause_log == [True, False] and not dlg.is_capturing_hotkey()
+    dlg._app = None
 
     # 应用 & 确定语义
     dlg._select_theme("dark")

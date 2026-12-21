@@ -445,7 +445,11 @@ class PinWindow(QWidget):
             f"QComboBox::drop-down{{border:none;width:18px;background:transparent;}}"
             f"QComboBox::down-arrow{{image:none;border:none;}}"
             f"QComboBox QAbstractItemView{{background:{t['card']};color:{t['text']};"
-            f"border:1px solid {t['border_strong']};border-radius:6px;outline:0;}}"
+            f"border:1px solid {t['border_strong']};border-radius:8px;outline:0;padding:3px;}}"
+            f"QComboBox QAbstractItemView::item{{background:{t['card']};color:{t['text']};"
+            f"min-height:24px;padding:2px 8px;border-radius:5px;border:none;}}"
+            f"QComboBox QAbstractItemView::item:hover{{background:{t['hover']};}}"
+            f"QComboBox QAbstractItemView::item:selected{{background:{t['accent']};color:{t['accent_fg']};}}"
             f"QPushButton{{background:{t['raised']};color:{t['text2']};border:none;"
             f"border-radius:5px;padding:0 9px;font-size:11px;font-family:{theme.FONT_UI};}}"
             f"QPushButton:hover{{background:{t['active_bg']};color:{t['accent']};}}")

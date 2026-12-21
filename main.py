@@ -41,6 +41,7 @@ from ocr import OcrRunner, available as ocr_available
 from translate import TranslateClient
 
 HK_CAPTURE, HK_PIN, HK_CLOSE, HK_HIDE, HK_CLIP = 1, 2, 3, 4, 5
+HK_CAP_PIN, HK_CAP_LIVE_TR, HK_CAP_TR, HK_CAP_LONGSHOT, HK_CAP_QR, HK_CAP_GIF = 6, 7, 8, 9, 10, 11
 
 
 class _Relay(QObject):
@@ -272,7 +273,10 @@ class App:
 
     # ------------------------------------------------ 热键
     _HK_NAMES = {HK_CAPTURE: "截图", HK_PIN: "剪贴板贴图", HK_CLOSE: "关闭所有贴图",
-                 HK_HIDE: "隐藏/显示贴图", HK_CLIP: "剪贴板历史"}
+                 HK_HIDE: "隐藏/显示贴图", HK_CLIP: "剪贴板历史",
+                 HK_CAP_PIN: "快捷钉图", HK_CAP_LIVE_TR: "快捷实时翻译",
+                 HK_CAP_TR: "快捷原图翻译", HK_CAP_LONGSHOT: "快捷长截图",
+                 HK_CAP_QR: "快捷二维码扫描", HK_CAP_GIF: "快捷 GIF 录制"}
 
     @staticmethod
     def _hk_text(value) -> str:
@@ -281,12 +285,19 @@ class App:
         return parts[0] if parts else "未设置"
 
     def _start_hotkeys(self):
+        self._hk_paused = False
         hk = self.cfg["hotkeys"]
         raw = {HK_CAPTURE: hk.get("capture", ""),
                HK_PIN: hk.get("pin_clipboard", ""),
                HK_CLOSE: hk.get("close_all_pins", ""),
                HK_HIDE: hk.get("hide_show_pins", ""),
-               HK_CLIP: self.cfg["clip"].get("hotkey", "")}
+               HK_CLIP: self.cfg["clip"].get("hotkey", ""),
+               HK_CAP_PIN: hk.get("capture_pin", ""),
+               HK_CAP_LIVE_TR: hk.get("capture_live_tr", ""),
+               HK_CAP_TR: hk.get("capture_translate", ""),
+               HK_CAP_LONGSHOT: hk.get("capture_longshot", ""),
+               HK_CAP_QR: hk.get("capture_qr", ""),
+               HK_CAP_GIF: hk.get("capture_gif", "")}
         # 每个功能可绑两个组合：逐组合校验，非法 / 与已占用组合重复的剔除并提示
         combos, owner = {}, {}
         for hid, value in raw.items():
@@ -327,11 +338,37 @@ class App:
     def _show_hk_failed(self):
         if not self._hk_fail_pending:
             return
-        self.tray.showMessage("SnapPin 快捷键", "\n".join(self._hk_fail_pending),
-                              QSystemTrayIcon.Information, 4500)
+        msg = "\n".join(self._hk_fail_pending)
         self._hk_fail_pending = []
+        if self._settings_dlg is not None and self._settings_dlg.isVisible():
+            try:
+                self._settings_dlg.show_hk_notice(msg.replace("\n", "；"))
+            except Exception:
+                pass
+        self.tray.showMessage("SnapPin 快捷键", msg,
+                              QSystemTrayIcon.Information, 4500)
+
+    def set_hotkeys_paused(self, paused: bool):
+        """录入快捷键期间临时注销系统全局热键，防止按下已绑定热键触发死循环。"""
+        paused = bool(paused)
+        if paused == getattr(self, "_hk_paused", False):
+            return
+        self._hk_paused = paused
+        if paused:
+            if getattr(self, "hotkeys", None) is not None:
+                self.hotkeys.stop()
+        else:
+            self._start_hotkeys()
 
     def _on_hotkey(self, hk_id):
+        if getattr(self, "_hk_paused", False):
+            return
+        if self._settings_dlg is not None:
+            try:
+                if self._settings_dlg.isVisible() and self._settings_dlg.is_capturing_hotkey():
+                    return
+            except RuntimeError:
+                self._settings_dlg = None
         if hk_id == HK_CAPTURE:
             self.start_capture()
         elif hk_id == HK_PIN:
@@ -342,6 +379,18 @@ class App:
             self.toggle_pins()
         elif hk_id == HK_CLIP:
             self.toggle_clip()
+        elif hk_id == HK_CAP_PIN:
+            self.start_capture(auto_action="pin")
+        elif hk_id == HK_CAP_LIVE_TR:
+            self.start_capture(auto_action="live_tr")
+        elif hk_id == HK_CAP_TR:
+            self.start_capture(auto_action="translate")
+        elif hk_id == HK_CAP_LONGSHOT:
+            self.start_capture(auto_action="longshot")
+        elif hk_id == HK_CAP_QR:
+            self.start_capture(auto_action="qrcode")
+        elif hk_id == HK_CAP_GIF:
+            self.start_capture(auto_action="gif")
 
     # ------------------------------------------------ 剪贴板历史/密码管理（clip/pwman 挂载点）
     def toggle_clip(self):
@@ -464,7 +513,7 @@ class App:
                                   QSystemTrayIcon.Warning, 6000)
 
     # ------------------------------------------------ 截图
-    def start_capture(self):
+    def start_capture(self, auto_action: str = ""):
         if self._overlay is not None:
             try:
                 if self._overlay.isVisible() or getattr(self._overlay, "_longshot", False) \
@@ -479,7 +528,8 @@ class App:
         from capture import CaptureOverlay
         screen = self.qapp.screenAt(QCursor.pos()) or self.qapp.primaryScreen()
         self._overlay = CaptureOverlay(
-            screen, self.cfg, ocr_runner=self.ocr, translator=self.translator)
+            screen, self.cfg, ocr_runner=self.ocr, translator=self.translator,
+            auto_action=auto_action)
         self._overlay.setAttribute(Qt.WA_DeleteOnClose, True)
         self._overlay.sig_pin.connect(self._on_pin)
         self._overlay.sig_pin_translate.connect(self._on_pin_translate)
@@ -600,7 +650,11 @@ class App:
             f"截图 ({self._hk_text(self.cfg['hotkeys'].get('capture'))})")
         self._act_clip.setText(
             f"剪贴板历史 ({self._hk_text(self.cfg['clip'].get('hotkey'))})")
-        self.tray.showMessage("SnapPin", "设置已保存", QSystemTrayIcon.Information, 2000)
+        # 设置窗口可见时底部已有「✓ 已应用并保存」内联提示，不再重复弹系统通知打扰
+        dlg = getattr(self, "_settings_dlg", None)
+        if dlg is None or not dlg.isVisible():
+            self.tray.showMessage("SnapPin", "设置已保存",
+                                  QSystemTrayIcon.Information, 2000)
 
     def quit(self):
         self.hotkeys.stop()
@@ -630,14 +684,44 @@ class App:
         self.qapp.quit()
 
 
+def _setup_app_identity():
+    """注册独立 Windows AppUserModelID，避免源码 pythonw 运行时通知横幅显示为 Python 图标/名称。"""
+    if sys.platform != "win32":
+        return
+    aumid = "SnapPin.Desktop.App"
+    try:
+        import ctypes
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(aumid)
+    except Exception:
+        pass
+    try:
+        import winreg
+        ico = os.path.join(config.app_root(), "snappin.ico")
+        if not os.path.isfile(ico):
+            meipass = getattr(sys, "_MEIPASS", "")
+            cand = os.path.join(meipass, "snappin.ico") if meipass else ""
+            if cand and os.path.isfile(cand):
+                ico = cand
+        with winreg.CreateKey(winreg.HKEY_CURRENT_USER,
+                              rf"Software\Classes\AppUserModelId\{aumid}") as key:
+            winreg.SetValueEx(key, "DisplayName", 0, winreg.REG_SZ, "SnapPin")
+            if os.path.isfile(ico):
+                winreg.SetValueEx(key, "IconUri", 0, winreg.REG_SZ, os.path.abspath(ico))
+    except Exception:
+        pass
+
+
 def main():
     # 防呆：环境里若带着 QT_QPA_PLATFORM=offscreen（CI / 某些 shell 会导出），
     # 主程序会静默进入离屏模式——没有托盘图标、窗口不可见、热键按下去也没
     # 反应，表现就是「启动了但什么都没有」。除显式要求外一律清掉。
     if os.environ.get("QT_QPA_PLATFORM", "").lower() == "offscreen":
         os.environ.pop("QT_QPA_PLATFORM", None)
+    _setup_app_identity()
     qapp = QApplication(sys.argv)
     qapp.setApplicationName("SnapPin")
+    qapp.setApplicationDisplayName("SnapPin")
+    qapp.setWindowIcon(app_icon())
     theme.apply_app_palette(qapp, config.load())
     app_holder = {}
 

@@ -22,6 +22,13 @@ DEFAULTS = {
         "close_all_pins": "Alt+2",    # 关闭所有贴图窗口
         "hide_show_pins": "Ctrl+Shift+2",  # 隐藏/显示所有贴图
         "pin_clipboard": "Ctrl+Alt+V",     # 剪贴板贴图
+        # 截图后快捷动作（默认留空，按需在 设置→快捷键 绑定；框选松手即直达）
+        "capture_pin": "",            # 框选即钉图
+        "capture_live_tr": "",        # 框选即实时翻译
+        "capture_translate": "",      # 框选即原图翻译
+        "capture_longshot": "",       # 框选即长截图
+        "capture_qr": "",             # 框选即二维码扫描
+        "capture_gif": "",            # 框选即 GIF 录制
     },
     "capture": {
         "ui_detect": True,          # 窗口吸附
