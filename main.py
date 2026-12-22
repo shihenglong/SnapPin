@@ -176,8 +176,19 @@ class App:
         ready = self._upd_ready
         if not ready:
             return
-        parent = self.qapp.activeWindow()
-        box = QMessageBox(parent)
+        old = getattr(self, "_upd_box", None)
+        if old is not None:
+            try:
+                old.show()
+                old.raise_()
+                old.activateWindow()
+                return
+            except RuntimeError:
+                self._upd_box = None
+        box = QMessageBox(None)
+        box.setWindowFlags(box.windowFlags() | Qt.WindowStaysOnTopHint)
+        box.setWindowModality(Qt.NonModal)
+        box.setAttribute(Qt.WA_DeleteOnClose, True)
         box.setWindowTitle("更新已就绪")
         box.setText(f"SnapPin {ready['tag']} 已下载完成"
                     f"（{ready['size'] / 1048576:.0f} MB）。")
@@ -185,16 +196,24 @@ class App:
         ok = box.addButton("立即更新", QMessageBox.AcceptRole)
         box.addButton("稍后", QMessageBox.RejectRole)
         box.setDefaultButton(ok)
-        box.exec()
-        if box.clickedButton() is not ok:
-            return
-        try:
-            config.save(self.cfg)
-            self._upd_flow.install()
-        except Exception as exc:
-            QMessageBox.warning(parent, "无法自动更新", str(exc))
-            return
-        QTimer.singleShot(300, self.quit)
+
+        def _on_clicked(btn):
+            if btn is not ok:
+                return
+            try:
+                config.save(self.cfg)
+                self._upd_flow.install()
+            except Exception as exc:
+                QMessageBox.warning(None, "无法自动更新", str(exc))
+                return
+            QTimer.singleShot(300, self.quit)
+
+        box.buttonClicked.connect(_on_clicked)
+        box.destroyed.connect(lambda: setattr(self, "_upd_box", None))
+        self._upd_box = box
+        box.show()
+        box.raise_()
+        box.activateWindow()
 
     def _on_tray_message_clicked(self):
         if self._upd_ready:
@@ -349,15 +368,25 @@ class App:
                               QSystemTrayIcon.Information, 4500)
 
     def set_hotkeys_paused(self, paused: bool):
-        """录入快捷键期间临时注销系统全局热键，防止按下已绑定热键触发死循环。"""
+        """录入快捷键期间临时屏蔽全局热键，防止按下已绑定热键触发死循环。
+        仅切换标志位 + 异步防抖重挂，绝不在 focusOutEvent 等 UI 事件中同步 wait() 卡死主线程。"""
         paused = bool(paused)
-        if paused == getattr(self, "_hk_paused", False):
-            return
         self._hk_paused = paused
+        if not hasattr(self, "_hk_sync_timer") or self._hk_sync_timer is None:
+            self._hk_sync_timer = QTimer()
+            self._hk_sync_timer.setSingleShot(True)
+            self._hk_sync_timer.setInterval(80)
+            self._hk_sync_timer.timeout.connect(self._flush_hotkeys_paused)
+        self._hk_sync_timer.start()
+
+    def _flush_hotkeys_paused(self):
+        paused = getattr(self, "_hk_paused", False)
         if paused:
             if getattr(self, "hotkeys", None) is not None:
                 self.hotkeys.stop()
         else:
+            if getattr(self, "hotkeys", None) is not None:
+                self.hotkeys.stop()
             self._start_hotkeys()
 
     def _on_hotkey(self, hk_id):
@@ -524,9 +553,35 @@ class App:
                     return
             except RuntimeError:
                 self._overlay = None
+        # 总闸防御：
+        # 1) 若右键菜单正打开着，先收起菜单避免其拦截截图鼠标事件
+        popup = self.qapp.activePopupWidget()
+        if popup is not None:
+            try:
+                popup.close()
+            except Exception:
+                pass
+        # 2) 若有真正必须模态的对话框（如保存路径/编辑密码/删除确认）正打开着，
+        #    直接置前该对话框而不启动无法接收鼠标事件的「半死」截图覆盖层
+        modal = self.qapp.activeModalWidget()
+        if modal is not None:
+            try:
+                modal.raise_()
+                modal.activateWindow()
+            except Exception:
+                pass
+            return
         from PySide6.QtGui import QCursor
         from capture import CaptureOverlay
         screen = self.qapp.screenAt(QCursor.pos()) or self.qapp.primaryScreen()
+        # 如果设置窗正在展示且处于快捷键录入态，直接忽略
+        settings_dlg = getattr(self, "_settings_dlg", None)
+        if settings_dlg is not None:
+            try:
+                if settings_dlg.isVisible() and settings_dlg.is_capturing_hotkey():
+                    return
+            except RuntimeError:
+                self._settings_dlg = None
         self._overlay = CaptureOverlay(
             screen, self.cfg, ocr_runner=self.ocr, translator=self.translator,
             auto_action=auto_action)
@@ -540,11 +595,8 @@ class App:
         self._overlay.sig_cancelled.connect(lambda: setattr(self, "_overlay", None))
         self._overlay.destroyed.connect(lambda: setattr(self, "_overlay", None))
         self._overlay.start()
-        try:
-            import winfront
-            winfront.force_front(self._overlay)
-        except Exception:
-            pass
+        self._overlay.raise_()
+        self._overlay.activateWindow()
 
     def _on_pin(self, pix: QPixmap, glob: QRect, translate: bool = False):
         try:

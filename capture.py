@@ -1132,6 +1132,190 @@ def _format_live_translated(paras: list[dict], results: list[str]) -> str:
     return "\n\n".join(blocks).strip()
 
 
+class _QrResultDialog(QWidget):
+    """Apple HIG 风格二维码识别结果浮窗（浅/深双主题，无边框圆角卡片，可划选复制）。"""
+
+    def __init__(self, text: str, cfg: dict = None):
+        super().__init__(None, Qt.Window | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint)
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WA_DeleteOnClose, True)
+        self._text = text or ""
+        self._is_url = self._text.lower().startswith(("http://", "https://"))
+        self._t = theme.tokens(cfg)
+        self._drag_off: QPoint | None = None
+        t = self._t
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+
+        card = QFrame(self)
+        card.setObjectName("qrCard")
+        card.setFixedWidth(408)
+        card.setStyleSheet(
+            f"#qrCard{{background:{t['card']};border:1px solid {t['border_strong']};"
+            f"border-radius:14px;font-family:{theme.FONT_UI};}}")
+        outer.addWidget(card)
+
+        col = QVBoxLayout(card)
+        col.setContentsMargins(18, 16, 16, 16)
+        col.setSpacing(12)
+
+        hdr = QHBoxLayout()
+        hdr.setContentsMargins(0, 0, 0, 0)
+        hdr.setSpacing(8)
+
+        badge_ic = QLabel(card)
+        badge_ic.setFixedSize(26, 26)
+        badge_ic.setAlignment(Qt.AlignCenter)
+        badge_ic.setPixmap(icon("qrcode", t["accent_fg"], 15, 1.8).pixmap(15, 15))
+        badge_ic.setStyleSheet(
+            f"background:{t['accent']};border-radius:7px;border:none;")
+        hdr.addWidget(badge_ic)
+
+        title = QLabel("二维码识别结果", card)
+        title.setStyleSheet(
+            f"font-size:14px;font-weight:700;color:{t['text']};background:transparent;border:none;")
+        hdr.addWidget(title)
+
+        copied_pill = QLabel("✓ 已复制", card)
+        copied_pill.setStyleSheet(
+            f"font-size:11px;font-weight:600;color:{t['success']};"
+            f"background:{t['success_bg']};border-radius:6px;padding:2px 8px;border:none;")
+        hdr.addWidget(copied_pill)
+        hdr.addStretch(1)
+
+        btn_x = QToolButton(card)
+        btn_x.setIcon(icon("close", t["muted"], 14, 1.6))
+        btn_x.setIconSize(QSize(13, 13))
+        btn_x.setFixedSize(26, 26)
+        btn_x.setCursor(Qt.PointingHandCursor)
+        btn_x.setFocusPolicy(Qt.NoFocus)
+        btn_x.setStyleSheet(
+            f"QToolButton{{border:none;border-radius:7px;background:transparent;}}"
+            f"QToolButton:hover{{background:{t['hover']};}}")
+        btn_x.clicked.connect(self.close)
+        hdr.addWidget(btn_x)
+        col.addLayout(hdr)
+
+        self._edit = QTextEdit(card)
+        self._edit.setReadOnly(True)
+        self._edit.setPlainText(self._text)
+        self._edit.viewport().setCursor(Qt.IBeamCursor)
+        self._edit.setFrameShape(QFrame.NoFrame)
+        self._edit.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self._edit.setStyleSheet(
+            f"QTextEdit{{background:{t['raised']};color:{t['accent'] if self._is_url else t['text']};"
+            f"border:1px solid {t['border']};border-radius:9px;padding:8px 10px;"
+            f"font-size:12.5px;font-family:{theme.FONT_MONO if self._is_url else theme.FONT_UI};}}")
+        self._edit.ensurePolished()
+        fm = self._edit.fontMetrics()
+        lines_est = max(1, (fm.horizontalAdvance(self._text) + 335) // 336)
+        lines_est = max(lines_est, len(self._text.splitlines()))
+        self._edit.setFixedHeight(max(44, min(160, lines_est * fm.lineSpacing() + 26)))
+        col.addWidget(self._edit)
+
+        btns = QHBoxLayout()
+        btns.setContentsMargins(0, 0, 0, 0)
+        btns.setSpacing(8)
+        btns.addStretch(1)
+
+        btn_close = QPushButton("关闭", card)
+        btn_close.setCursor(Qt.PointingHandCursor)
+        btn_close.setFocusPolicy(Qt.NoFocus)
+        btn_close.setFixedHeight(32)
+        btn_close.setStyleSheet(
+            f"QPushButton{{background:transparent;color:{t['text2']};"
+            f"border:1px solid {t['border_strong']};border-radius:8px;padding:0 16px;"
+            f"font-size:12.5px;font-weight:500;}}"
+            f"QPushButton:hover{{background:{t['hover']};color:{t['text']};}}")
+        btn_close.clicked.connect(self.close)
+
+        self._btn_copy = QPushButton("再次复制", card)
+        self._btn_copy.setCursor(Qt.PointingHandCursor)
+        self._btn_copy.setFocusPolicy(Qt.NoFocus)
+        self._btn_copy.setFixedHeight(32)
+        self._btn_copy.setStyleSheet(
+            f"QPushButton{{background:{t['raised'] if self._is_url else t['accent']};"
+            f"color:{t['text'] if self._is_url else t['accent_fg']};"
+            f"border:{'1px solid ' + t['border_strong'] if self._is_url else 'none'};"
+            f"border-radius:8px;padding:0 16px;font-size:12.5px;font-weight:600;}}"
+            f"QPushButton:hover{{background:{t['hover'] if self._is_url else t['accent_hover']};}}")
+        self._btn_copy.clicked.connect(self._copy_again)
+
+        btns.addWidget(btn_close)
+        btns.addWidget(self._btn_copy)
+
+        if self._is_url:
+            btn_open = QPushButton("打开链接", card)
+            btn_open.setCursor(Qt.PointingHandCursor)
+            btn_open.setFocusPolicy(Qt.NoFocus)
+            btn_open.setFixedHeight(32)
+            btn_open.setStyleSheet(
+                f"QPushButton{{background:{t['accent']};color:{t['accent_fg']};"
+                f"border:none;border-radius:8px;padding:0 18px;"
+                f"font-size:12.5px;font-weight:600;}}"
+                f"QPushButton:hover{{background:{t['accent_hover']};}}")
+            btn_open.clicked.connect(self._open_url)
+            btns.addWidget(btn_open)
+
+        col.addLayout(btns)
+        self.adjustSize()
+        QShortcut(QKeySequence(Qt.Key_Escape), self, activated=self.close)
+        if self._is_url:
+            QShortcut(QKeySequence(Qt.Key_Return), self, activated=self._open_url)
+            QShortcut(QKeySequence(Qt.Key_Enter), self, activated=self._open_url)
+
+        scr = QApplication.screenAt(QCursor.pos()) or QApplication.primaryScreen()
+        ag = scr.availableGeometry() if scr else QRect(0, 0, 1920, 1080)
+        self.move(ag.center().x() - self.width() // 2, ag.center().y() - self.height() // 2)
+
+    def _copy_again(self):
+        sel = self._edit.textCursor().selectedText().strip()
+        QApplication.clipboard().setText(sel or self._text)
+        self._btn_copy.setText("✓ 已复制")
+        QTimer.singleShot(900, lambda: self._btn_copy.setText("再次复制") if not self.isHidden() else None)
+
+    def _open_url(self):
+        from PySide6.QtGui import QDesktopServices
+        QDesktopServices.openUrl(QUrl(self._text))
+        self.close()
+
+    def mousePressEvent(self, e):
+        if e.button() == Qt.LeftButton:
+            self._drag_off = e.globalPosition().toPoint() - self.frameGeometry().topLeft()
+            e.accept()
+            return
+        super().mousePressEvent(e)
+
+    def mouseMoveEvent(self, e):
+        if self._drag_off is not None and (e.buttons() & Qt.LeftButton):
+            self.move(e.globalPosition().toPoint() - self._drag_off)
+            e.accept()
+            return
+        super().mouseMoveEvent(e)
+
+    def mouseReleaseEvent(self, e):
+        if e.button() == Qt.LeftButton and self._drag_off is not None:
+            self._drag_off = None
+            e.accept()
+            return
+        super().mouseReleaseEvent(e)
+
+
+_QR_RESULTS = []   # 防止无父窗口的结果卡片被提前 GC
+
+
+def _show_qr_result(text: str, cfg: dict = None):
+    dlg = _QrResultDialog(text, cfg)
+    _QR_RESULTS.append(dlg)
+    dlg.destroyed.connect(lambda: _QR_RESULTS.remove(dlg) if dlg in _QR_RESULTS else None)
+    dlg.show()
+    dlg.raise_()
+    dlg.activateWindow()
+    return dlg
+
+
 class LiveTranslateOverlay(QWidget):
     """屏幕区域实时自动翻译浮窗：自动监测区域变化 → OCR → 独立通道译文展示。
 
@@ -4200,24 +4384,22 @@ class CaptureOverlay(QWidget):
         if not qrs:
             self._tip.setText("未检测到二维码")
             self._tip.adjustSize()
+            tx = max(8, min(self._sel.left(), self.width() - self._tip.width() - 8))
+            ty = max(8, self._sel.top() - self._tip.height() - 8)
+            self._tip.move(tx, ty)
             self._tip.show()
+            self._tip.raise_()
             return
         txt = qrs[0]["text"]
         QApplication.clipboard().setText(txt)
-        is_url = txt.lower().startswith(("http://", "https://"))
-        if is_url:
-            box = QMessageBox(self)
-            box.setWindowTitle("二维码识别结果")
-            box.setText(f"已复制链接到剪贴板：\n{txt}")
-            btn_open = box.addButton("浏览器打开", QMessageBox.AcceptRole)
-            box.addButton("关闭", QMessageBox.RejectRole)
-            box.exec()
-            if box.clickedButton() is btn_open:
-                from PySide6.QtGui import QDesktopServices
-                QDesktopServices.openUrl(QUrl(txt))
-        else:
-            QMessageBox.information(self, "二维码识别结果（已复制）", txt)
+        cfg = self._cfg
+        # 先收起全屏置顶截图覆盖层与工具栏，避免遮挡结果卡片导致按钮无法点击
+        if self._toolbar is not None:
+            self._toolbar.hide()
+        self._tip.hide()
+        self.hide()
         self.close()
+        _show_qr_result(txt, cfg)
 
     def _start_live_translate(self):
         self._commit_text()

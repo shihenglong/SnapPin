@@ -654,11 +654,12 @@ class SettingsDialog(QDialog):
         app.set_hotkeys_paused(self.is_capturing_hotkey())
 
     def _show_hk_warning(self, msg: str, popup: bool = True):
-        self._saved_tip.setStyleSheet(f"color:#EF4444;font-size:11.5px;font-weight:600;background:transparent;")
+        # 统一用底部醒目红底胶囊提示，不再弹模态 QMessageBox 阻塞设置页或全局截图
+        self._saved_tip.setStyleSheet(
+            "color:#DC2626;background:rgba(239,68,68,0.12);border-radius:6px;"
+            "padding:3px 10px;font-size:11.5px;font-weight:600;")
         self._saved_tip.setText(f"⚠ {msg}")
-        self._saved_timer.start(4500)
-        if popup and (QApplication.platformName() or "").lower() != "offscreen":
-            QMessageBox.warning(self, "快捷键冲突", msg)
+        self._saved_timer.start(5000)
 
     def _check_hk_conflict(self, editor: HotkeyEdit, new_combo: str) -> str:
         nk = combo_key(new_combo)
@@ -1321,10 +1322,24 @@ class SettingsDialog(QDialog):
         return os.path.join(config.app_root(), rel)
 
     def _show_wechat_qr(self):
+        old = getattr(self, "_qr_dlg", None)
+        if old is not None:
+            try:
+                old.show()
+                old.raise_()
+                old.activateWindow()
+                return
+            except RuntimeError:
+                self._qr_dlg = None
+
         t = self._t
         dlg = QDialog(self)
         dlg.setWindowTitle("联系作者（微信）")
         dlg.setWindowFlags(Qt.Dialog | Qt.WindowCloseButtonHint)
+        # 必须非模态：否则触发截图快捷键时 Qt 模态机制会拦截并吞掉截图覆盖层的鼠标框选事件
+        dlg.setWindowModality(Qt.NonModal)
+        dlg.setModal(False)
+        dlg.setAttribute(Qt.WA_DeleteOnClose, True)
         dlg.setFixedWidth(296)
         dlg.setStyleSheet(
             f"QDialog{{background:{t['card']};font-family:{theme.FONT_UI};}}"
@@ -1359,9 +1374,17 @@ class SettingsDialog(QDialog):
 
         btn_ok = QPushButton("关闭", dlg)
         btn_ok.setCursor(Qt.PointingHandCursor)
-        btn_ok.clicked.connect(dlg.accept)
+        btn_ok.clicked.connect(dlg.close)
         lay.addWidget(btn_ok, 0, Qt.AlignCenter)
-        dlg.exec()
+
+        dlg.destroyed.connect(lambda: setattr(self, "_qr_dlg", None))
+        self._qr_dlg = dlg
+        dlg.adjustSize()
+        g = self.frameGeometry()
+        dlg.move(g.center().x() - dlg.width() // 2, g.center().y() - dlg.height() // 2)
+        dlg.show()
+        dlg.raise_()
+        dlg.activateWindow()
 
     def _open_data_dir(self):
         try:
@@ -1451,16 +1474,35 @@ class SettingsDialog(QDialog):
         flow = self._flow()
         if not flow.package:
             return
+        old = getattr(self, "_upd_box", None)
+        if old is not None:
+            try:
+                old.show()
+                old.raise_()
+                old.activateWindow()
+                return
+            except RuntimeError:
+                self._upd_box = None
         box = QMessageBox(self)
+        box.setWindowModality(Qt.NonModal)
+        box.setAttribute(Qt.WA_DeleteOnClose, True)
         box.setWindowTitle("更新已就绪")
         box.setText(f"{version.APP_NAME} {flow.tag or ''} 已下载完成。")
         box.setInformativeText("点击「立即更新」将退出程序、替换文件并自动重启。")
         ok = box.addButton("立即更新", QMessageBox.AcceptRole)
         box.addButton("稍后", QMessageBox.RejectRole)
         box.setDefaultButton(ok)
-        box.exec()
-        if box.clickedButton() is ok:
-            self._do_install()
+
+        def _on_clicked(btn):
+            if btn is ok:
+                self._do_install()
+
+        box.buttonClicked.connect(_on_clicked)
+        box.destroyed.connect(lambda: setattr(self, "_upd_box", None))
+        self._upd_box = box
+        box.show()
+        box.raise_()
+        box.activateWindow()
 
     def _do_install(self):
         flow = self._flow()

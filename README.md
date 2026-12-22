@@ -152,7 +152,7 @@
 ```bash
 git clone https://github.com/shihenglong/SnapPin.git
 cd SnapPin
-pip install PySide6 numpy pillow onnxruntime opencv-python-headless
+pip install PySide6 numpy pillow onnxruntime opencv-python-headless zxing-cpp
 python main.py
 ```
 

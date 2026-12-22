@@ -13,7 +13,7 @@ a = Analysis(
         "PIL.Image", "PIL._imaging",
         "ocr_engine", "ocr_layout", "offline_dict", "theme",
         "onnxruntime", "onnxruntime.capi._pybind_state",
-        "cv2",
+        "cv2", "zxingcpp",
     ],
     hookspath=[],
     runtime_hooks=[],

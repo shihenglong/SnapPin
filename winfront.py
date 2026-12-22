@@ -1,4 +1,4 @@
-"""窗口强制置前 — 托盘菜单/单实例二启等「进程无前台权限」场景。
+﻿"""窗口强制置前 — 托盘菜单/单实例二启等「进程无前台权限」场景。
 
 热键路径没这个问题：RegisterHotKey 触发时系统会给进程前台权限；
 但托盘菜单点击、第二个实例启动等路径没有权限，Qt 的 raise_/activateWindow
@@ -29,7 +29,22 @@ def force_front(widget) -> bool:
         widget.activateWindow()
         if u32.GetForegroundWindow() == hwnd:
             return True
-        # 第二轮：挂输入队列 + TOPMOST 抬升
+        # 如果当前前台窗口已属于本进程（如开着设置页时触发截图），严禁模拟 ALT 击键
+        # 或 AttachThreadInput，否则会误触发窗口菜单循环并导致偶发卡顿/卡死
+        fg = u32.GetForegroundWindow()
+        if fg:
+            fg_pid = ctypes.c_ulong(0)
+            u32.GetWindowThreadProcessId(fg, ctypes.byref(fg_pid))
+            if fg_pid.value == k32.GetCurrentProcessId():
+                SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW = 0x2, 0x1, 0x40
+                HWND_TOPMOST = -1
+                u32.SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0,
+                                 SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW)
+                u32.BringWindowToTop(hwnd)
+                u32.SetForegroundWindow(hwnd)
+                u32.SetFocus(hwnd)
+                return u32.GetForegroundWindow() == hwnd
+        # 第二轮：跨进程挂输入队列 + TOPMOST 抬升
         # 托盘菜单路径下菜单刚关闭、前台权限已过期，后台进程直接
         # SetForegroundWindow 会被前台锁静默拒绝——先模拟一次 ALT 击键，
         # 让系统认为有用户输入（窗口管理器通用的绕过手法）。
