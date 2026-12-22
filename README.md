@@ -32,6 +32,8 @@
 前往 [GitHub Releases](https://github.com/shihenglong/SnapPin/releases/latest) 下载便携绿色包 **`SnapPin-x.y.z-windows-x64.zip`**（约 **102 MB**，已内置 PP-OCRv5 OCR 模型与 3.83 MB 离线词典，不再区分标准版与 300 MB 大包），解压后直接运行 `SnapPin.exe`。
 
 - **系统要求**：Windows 10 / 11 (x64)，免安装绿色运行。
+- **使用提醒**：请先将 zip **完整解压到普通文件夹**再运行 `SnapPin.exe`，不要在压缩软件内直接双击（否则 `vendor/` 内的 OCR 模型与离线词典不会一起释放）。
+- **Win11 智能应用控制提示**：未签名的开源程序在开启了「智能应用控制」的 Win11 电脑上可能被系统提示「无法验证其发布者」并阻止运行。可先右键 `SnapPin.exe` → 属性 → 勾选「解除锁定」；若仍被拦截，可在 Windows 安全中心 → 应用和浏览器控制 → 智能应用控制设置中关闭，或选择从源码运行（`python main.py`）。项目正在接入开源代码签名流程，详见下方 [代码签名政策](#代码签名政策code-signing-policy)。
 - **自动更新**：启动后静默检查 GitHub Releases（可在「设置 → 关于」关闭或手动检查），后台下载并校验后一键替换重启。
 - **数据隔离**：所有配置、剪贴板历史、密码库与缓存均保存在 `%APPDATA%\SnapPin`，升级或替换程序目录不会丢失任何数据。
 
@@ -224,6 +226,15 @@ SnapPin/
 - 跨多显示器同时拉框暂未合并虚拟桌面（当前以触发截图时光标所在屏幕为主）。
 - 贴图重启后自动恢复（应用重启还原此前未关闭的贴图）暂未实现。
 - 内置 3.83 MB 离线翻译为词典与高频短语级兜底，长句与复杂段落建议保持默认的免 Key 在线直连，或配置 Ollama / GLM / MiniMax API。
+
+## 代码签名政策（Code Signing Policy）
+
+为配合公开可追溯的开源构建与代码签名申请，SnapPin 遵循以下签名政策：
+
+- **构建来源**：所有正式发布产物均通过本仓库公开的 [GitHub Actions 工作流](.github/workflows/release.yml) 在干净的 `windows-latest` 环境中自动构建并打包，不接受手工上传未经审计的本地可执行文件。
+- **审核与权限**：代码签名与正式发版权限仅限仓库维护者持有，所有进入 `main` 的变更均公开透明可审查。
+- **依赖声明**：随包提供的 OCR 模型为公开的 PaddleOCR（PP-OCRv5 Mobile）ONNX 模型，离线词典由本仓库脚本构建，不包含任何闭源或恶意二进制组件。
+- **致谢**：Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/) *(applying / pending approval)*.
 
 ## 联系与支持
 

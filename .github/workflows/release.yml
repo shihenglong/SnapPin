@@ -1,0 +1,105 @@
+name: Build & Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "可选：手动触发时使用的版本号标签（留空则只构建 Artifact，不发 Release）"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Build Windows x64
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install build dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install PySide6 numpy pillow onnxruntime opencv-python-headless pyinstaller
+
+      - name: Verify version matches tag
+        shell: pwsh
+        run: |
+          $ver = python -c "import version; print(version.APP_VERSION)"
+          Write-Host "Source version: $ver"
+          if ("${{ github.ref }}" -like "refs/tags/v*") {
+            $tagVer = "${{ github.ref_name }}".TrimStart("v")
+            if ($tagVer -ne $ver) {
+              Write-Warning "Tag version ($tagVer) differs from version.py ($ver)"
+            }
+          }
+
+      - name: Build SnapPin.exe with PyInstaller
+        run: python -m PyInstaller --noconfirm --clean snappin.spec
+
+      - name: Upload unsigned exe artifact for SignPath
+        id: upload-unsigned
+        if: ${{ vars.SIGNPATH_ENABLED == 'true' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: snappin-unsigned
+          path: dist/SnapPin.exe
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Sign SnapPin.exe via SignPath (when enabled)
+        if: ${{ vars.SIGNPATH_ENABLED == 'true' }}
+        uses: signpath/github-action-submit-signing-request@v1
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}
+          github-artifact-id: ${{ steps.upload-unsigned.outputs.artifact-id }}
+          wait-for-completion: true
+          output-artifact-directory: dist/signed
+
+      - name: Replace SnapPin.exe with signed binary (when enabled)
+        if: ${{ vars.SIGNPATH_ENABLED == 'true' }}
+        shell: pwsh
+        run: |
+          $signed = Get-ChildItem -Path "dist/signed" -Filter "SnapPin.exe" -Recurse | Select-Object -First 1
+          if (-not $signed) {
+            throw "Signed SnapPin.exe not found in dist/signed"
+          }
+          Copy-Item -Path $signed.FullName -Destination "dist/SnapPin.exe" -Force
+          $sig = Get-AuthenticodeSignature "dist/SnapPin.exe"
+          Write-Host "Signature status: $($sig.Status) | Subject: $($sig.SignerCertificate.Subject)"
+
+      - name: Assemble release zip and verify CRC/MD5
+        run: python tools/make_release_zip.py
+
+      - name: Upload release zip artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: SnapPin-windows-x64
+          path: dist/SnapPin-*.zip
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Publish GitHub Release
+        if: ${{ startsWith(github.ref, 'refs/tags/v') }}
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          name: SnapPin ${{ github.ref_name }}
+          body_path: ${{ hashFiles(format('docs/release_notes_{0}.md', github.ref_name)) != '' && format('docs/release_notes_{0}.md', github.ref_name) || '' }}
+          generate_release_notes: ${{ hashFiles(format('docs/release_notes_{0}.md', github.ref_name)) == '' }}
+          files: dist/SnapPin-*.zip
