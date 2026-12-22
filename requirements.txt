@@ -1,0 +1,6 @@
+PySide6
+numpy
+pillow
+onnxruntime
+opencv-python-headless
+zxing-cpp
